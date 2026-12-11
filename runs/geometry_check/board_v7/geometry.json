@@ -1,0 +1,22 @@
+{
+  "image": "board_v7.png",
+  "image_id": 7,
+  "marker_ids": [
+    1,
+    2,
+    3
+  ],
+  "marker_method": "original",
+  "marker_count": 3,
+  "inliers": 12,
+  "rms_px": 0.3689022362232208,
+  "grid_inside": 90,
+  "warp_width": 810,
+  "warp_height": 896,
+  "coordinate_system": {
+    "origin": "top_left",
+    "x_direction": "right",
+    "y_direction": "down"
+  },
+  "status": "OK"
+}

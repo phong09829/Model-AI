@@ -1,0 +1,6 @@
+﻿board_id,board_name,crop_count,detected_circles,matched_circles,status,note
+1,board_v1,90,32,25,OK,
+13,board_v13,90,34,20,OK,
+63,board_v63,90,35,17,OK,
+115,board_v115,90,2,2,OK,
+118,board_v118,90,2,2,OK,

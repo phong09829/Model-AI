@@ -1,0 +1,32 @@
+{
+  "calibration_image": "board.png",
+  "image_size": [
+    640,
+    480
+  ],
+  "marker_ids": [
+    1,
+    2,
+    3
+  ],
+  "method": "original",
+  "selected_corners_px": [
+    [
+      117.0,
+      168.0
+    ],
+    [
+      293.0,
+      162.0
+    ],
+    [
+      294.0,
+      371.0
+    ],
+    [
+      115.0,
+      372.0
+    ]
+  ],
+  "coordinate_system": "top_left_x_right_y_down"
+}

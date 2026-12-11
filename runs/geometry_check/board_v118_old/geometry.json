@@ -1,0 +1,19 @@
+{
+  "image_id": 118,
+  "image": "board_v118.png",
+  "markers": [
+    1,
+    2,
+    3
+  ],
+  "method": "original",
+  "inliers": 12,
+  "rms_px": 0.5714296102523804,
+  "grid_inside": 90,
+  "warp_width": 896,
+  "warp_height": 808,
+  "rows": 10,
+  "cols": 9,
+  "extra_rotation": false,
+  "status": "OK"
+}
