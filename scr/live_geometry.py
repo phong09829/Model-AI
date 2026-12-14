@@ -460,7 +460,7 @@ def main():
         print("KHONG MO DUOC CAMERA DROIDCAM!")
         return
 
-    print("NGAY 39 - HOMOGRAPHY TRUC TIEP")
+    print(" HOMOGRAPHY TRUC TIEP")
     print("Nhan Q hoac ESC de thoat.")
 
     cv2.namedWindow(

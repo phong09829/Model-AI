@@ -9,6 +9,8 @@ import subprocess
 import sys
 import threading
 import time
+from datetime import datetime
+from uuid import uuid4
 from pathlib import Path
 
 import cv2
@@ -16,6 +18,7 @@ import numpy as np
 
 import live_geometry as geo
 import virtual_board as vb
+from move_detector import detect_move, read_board_csv as read_move_csv, print_result
 
 from predict_board import BoardPredictor
 from board_optimizer import (
@@ -37,7 +40,7 @@ ROTATE_MODE = 1
 LIVE_BOARD_ID = 9000
 ROWS = 10
 COLS = 9
-SCAN_INTERVAL = 5.0
+SCAN_INTERVAL = 1.0
 DETECT_EVERY = 10
 MAX_RMS_PX = 3.0
 MAX_UNSURE = 10
@@ -108,6 +111,8 @@ ANNOTATED_PATH = (
 )
 
 DEBUG_DIR = BASE / "runs" / "live_debug"
+MOVE_DIR = BASE / "runs" / "moves"
+STABLE_SCANS = 2
 
 
 # 4. XOAY ANH CAMERA
@@ -658,6 +663,8 @@ def recognize_frame(
         )
 
         preview_frame = None
+        move_board = None
+        move_unsure = set()
 
         # Tao anh ban co tam neu co du lieu
         for path in (
@@ -674,6 +681,8 @@ def recognize_frame(
                 preview_frame, _, _ = (
                     render_virtual_board(path)
                 )
+                if path == CHECKED_PATH:
+                    move_board, move_unsure = read_move_csv(path)
                 break
 
             except Exception as error:
@@ -709,7 +718,9 @@ def recognize_frame(
                 pieces,
                 unsure,
                 elapsed,
-                str(reason)
+                str(reason),
+                move_board,
+                move_unsure
             )
         )
 
@@ -920,6 +931,7 @@ def recognize_frame(
             return
 
         # 12.13. Ket qua duoc xac nhan
+        move_board, move_unsure = read_move_csv(checked_path)
         elapsed = (
             time.perf_counter() - started
         )
@@ -932,7 +944,9 @@ def recognize_frame(
                 piece_count,
                 unsure_count,
                 elapsed,
-                changed_count
+                changed_count,
+                move_board,
+                move_unsure
             )
         )
 
@@ -948,12 +962,153 @@ def recognize_frame(
         )
 
 
-# 13. NHAN KET QUA AI
+# 13. THEO DOI NUOC DI
+class MoveTracker:
+    def __init__(self):
+        self.base = None
+        self.base_unsure = set()
+        self.pending = None
+        self.pending_unsure = set()
+        self.streak = 0
+        self.latest = None
+        self.preview = None
+        self.status = "CHO BAN CO MOC"
+        self.last_move = "Chua co nuoc di"
+        self.count = 0
+        self.history = MOVE_DIR / (
+            datetime.now().strftime("moves_%Y%m%d_%H%M%S_")
+            + uuid4().hex[:8] + ".jsonl"
+        )
+
+    def clear_pending(self):
+        self.pending = None
+        self.pending_unsure = set()
+        self.streak = 0
+
+    def reset(self):
+        self.base = None
+        self.base_unsure = set()
+        self.preview = None
+        self.latest = None
+        self.clear_pending()
+        self.status = "DA RESET - CHO BAN CO MOC MOI"
+        self.last_move = "Chua co nuoc di tu moc moi"
+        print("DA RESET MOC; GIU NGUYEN LICH SU", flush=True)
+
+    def observe(self, number, frame, board, unsure, accepted):
+        # Chi luu ma tran da qua bo toi uu; khong doc lai CSV cu.
+        if board is None or frame is None:
+            self.latest = None
+            self.clear_pending()
+            self.status = "KHONG CO BAN CO DA TOI UU"
+            return
+        board = tuple(tuple(row) for row in board)
+        unsure = set(unsure)
+        self.latest = (number, frame, board, unsure)
+        if self.preview is not None:
+            return
+        if not accepted:
+            self.clear_pending()
+            self.status = "CHUA XAC NHAN - P DE KIEM TRA"
+            return
+        if self.pending == board:
+            self.streak += 1
+            self.pending_unsure.update(unsure)
+        else:
+            self.pending = board
+            self.pending_unsure = set(unsure)
+            self.streak = 1
+        if self.streak < STABLE_SCANS:
+            self.status = f"CHO ON DINH {self.streak}/{STABLE_SCANS}"
+            return
+        self.accept(number, board, self.pending_unsure, "AUTO")
+
+    def accept(self, number, board, unsure, mode):
+        if self.base is None:
+            self.base = board
+            self.base_unsure = set(unsure)
+            self.status = "DA LUU BAN CO MOC - " + mode
+            print(self.status, flush=True)
+            return True
+        result = detect_move(self.base, board, self.base_unsure, unsure)
+        kind = result["status"]
+        if kind == "NO_CHANGE":
+            self.base_unsure = set(unsure)
+            self.status = "BAN CO KHONG DOI"
+            return True
+        if kind not in ("MOVE", "CAPTURE"):
+            self.status = kind + " - GIU MOC; P/C HOAC R"
+            print("MOVE TRACKER:", kind, result["reason"], flush=True)
+            return False
+        entry = dict(result)
+        entry.update(
+            time=datetime.now().astimezone().isoformat(timespec="seconds"),
+            scan=number, move_number=self.count + 1, confirmation=mode
+        )
+        # Luu thanh cong moi doi moc; tranh mat nuoc di khi loi ghi file.
+        try:
+            self.history.parent.mkdir(parents=True, exist_ok=True)
+            with self.history.open("a", encoding="utf-8") as f:
+                f.write(json.dumps(entry, ensure_ascii=False) + "\n")
+        except OSError as error:
+            self.status = "LOI LUU LICH SU - GIU MOC"
+            print("LOI LUU NUOC DI:", error, flush=True)
+            return False
+        self.count += 1
+        self.base = board
+        self.base_unsure = set(unsure)
+        sr, sc = result["from"]
+        dr, dc = result["to"]
+        self.last_move = (
+            f"#{self.count} {kind}: {result['piece']} "
+            f"r{sr:02d}_c{sc:02d} -> r{dr:02d}_c{dc:02d}"
+        )
+        self.status = "DA GHI MAU NUOC DI - " + mode
+        print_result(result)
+        print("DA LUU:", self.history, flush=True)
+        return True
+
+    def toggle_preview(self):
+        self.clear_pending()
+        if self.preview is not None:
+            self.preview = None
+            self.status = "DA DONG XEM TAM"
+        elif self.latest is not None:
+            self.preview = self.latest
+            self.status = f"XEM TAM LUOT {self.preview[0]} - C DE XAC NHAN"
+        else:
+            self.status = "CHUA CO KET QUA TOI UU DE XEM"
+
+    def confirm_preview(self):
+        if self.preview is None:
+            self.status = "NHAN P ROI KIEM TRA BAN CO TRUOC"
+            return None
+        number, frame, board, _ = self.preview
+        # C nghia la nguoi dung da doi chieu tat ca 90 o trong anh tam.
+        if not self.accept(number, board, set(), "MANUAL"):
+            return None
+        self.preview = None
+        self.clear_pending()
+        return frame, number
+
+    def footer(self):
+        footer = np.full((88, PANEL_WIDTH * 2, 3), 35, dtype=np.uint8)
+        cv2.putText(footer, "NUOC DI: " + self.status, (15, 22), FONT,
+                    0.52, (0, 220, 255), 1, cv2.LINE_AA)
+        cv2.putText(footer, self.last_move, (15, 46), FONT,
+                    0.55, (220, 255, 220), 1, cv2.LINE_AA)
+        cv2.putText(footer, "P: xem tam | C: xac nhan anh tam | R: reset moc | Q: thoat",
+                    (15, 72), FONT, 0.50, (230, 230, 230), 1, cv2.LINE_AA)
+        return footer
+
+
+# 14. NHAN KET QUA AI
 
 def handle_results(
     virtual_frame,
     ai_status,
-    has_confirmed_board
+    has_confirmed_board,
+    tracker
 ):
 
     while True:
@@ -966,11 +1121,11 @@ def handle_results(
 
         kind = result[0]
 
-        # 13.1. Tien do
+        # 14.1. Tien do
         if kind == "PROGRESS":
             ai_status = result[1]
 
-        # 13.2. Ban co duoc xac nhan
+        # 14.2. Ban co duoc xac nhan
         elif kind == "OK":
 
             (
@@ -980,8 +1135,12 @@ def handle_results(
                 pieces,
                 unsure,
                 seconds,
-                changed
+                changed,
+                move_board,
+                move_unsure
             ) = result
+
+            tracker.observe(number, new_frame, move_board, move_unsure, True)
 
             virtual_frame = new_frame
             has_confirmed_board = True
@@ -1020,7 +1179,7 @@ def handle_results(
                 flush=True
             )
 
-        # 13.3. Ban co chua duoc xac nhan
+        # 14.3. Ban co chua duoc xac nhan
         elif kind == "REVIEW":
 
             (
@@ -1030,8 +1189,12 @@ def handle_results(
                 pieces,
                 unsure,
                 seconds,
-                reason
+                reason,
+                move_board,
+                move_unsure
             ) = result
+
+            tracker.observe(number, preview_frame, move_board, move_unsure, False)
 
             # Neu chua tung co ban co hop le:
             # hien ban co tam de nguoi dung kiem tra.
@@ -1110,7 +1273,7 @@ def handle_results(
                 flush=True
             )
 
-        # 13.4. Loi chuong trinh
+        # 14.4. Loi chuong trinh
         elif kind == "FAILED":
 
             (
@@ -1120,6 +1283,7 @@ def handle_results(
                 seconds
             ) = result
 
+            tracker.observe(number, None, None, set(), False)
             ai_status = (
                 "AI FAILED - GIU BAN CO HIEN TAI"
             )
@@ -1151,7 +1315,7 @@ def handle_results(
     )
 
 
-# 14. CHUONG TRINH CHINH
+# 15. CHUONG TRINH CHINH
 
 def main():
 
@@ -1167,7 +1331,7 @@ def main():
     )
 
     print(
-        "Nhan Q hoac ESC de thoat\n",
+        "P: xem tam | C: xac nhan | R: reset moc | Q/ESC: thoat\n",
         flush=True
     )
 
@@ -1189,11 +1353,11 @@ def main():
 
     try:
 
-        # 14.1. Nap ArUco
+        # 15.1. Nap ArUco
         marker_corners = geo.load_config()
         detector = geo.create_detector()
 
-        # 14.2. Nap CNN mot lan
+        # 15.2. Nap CNN mot lan
         print(
             "DANG NAP RESNET18 VAO RAM...",
             flush=True
@@ -1206,7 +1370,7 @@ def main():
             flush=True
         )
 
-        # 14.3. Mo giao dien
+        # 15.3. Mo giao dien
         cv2.namedWindow(
             WINDOW_NAME,
             cv2.WINDOW_NORMAL
@@ -1215,13 +1379,15 @@ def main():
         cv2.resizeWindow(
             WINDOW_NAME,
             PANEL_WIDTH * 2,
-            PANEL_HEIGHT + HEADER_HEIGHT
+            PANEL_HEIGHT + HEADER_HEIGHT + 88
         )
 
-        # 14.4. Trang thai ban dau
+        # 15.4. Trang thai ban dau
         virtual_frame = create_waiting_frame()
 
         has_confirmed_board = False
+        tracker = MoveTracker()
+        print("LICH SU NUOC DI:", tracker.history, flush=True)
 
         detected = {}
         H = None
@@ -1233,7 +1399,7 @@ def main():
         scan_number = 0
         frame_count = 0
 
-        # 14.5. Vong lap camera
+        # 15.5. Vong lap camera
         while True:
 
             ok, raw_frame = camera.read()
@@ -1253,7 +1419,7 @@ def main():
 
             frame_count += 1
 
-            # 14.6. Phat hien marker
+            # 15.6. Phat hien marker
             if frame_count % DETECT_EVERY == 0:
 
                 detected = geo.detect_markers(
@@ -1280,7 +1446,7 @@ def main():
                 else:
                     marker_status = "ARUCO OK"
 
-            # 14.7. Nhan ket qua tu worker
+            # 15.7. Nhan ket qua tu worker
             (
                 virtual_frame,
                 ai_status,
@@ -1288,10 +1454,11 @@ def main():
             ) = handle_results(
                 virtual_frame,
                 ai_status,
-                has_confirmed_board
+                has_confirmed_board,
+                tracker
             )
 
-            # 14.8. Kiem tra worker
+            # 15.8. Kiem tra worker
             if (
                 worker is not None
                 and not worker.is_alive()
@@ -1304,7 +1471,7 @@ def main():
                     time.monotonic()
                 )
 
-            # 14.9. Bat dau nhan dien
+            # 15.9. Bat dau nhan dien
             can_scan = (
                 worker is None
                 and marker_status == "ARUCO OK"
@@ -1335,14 +1502,14 @@ def main():
 
                 ai_status = "AI DANG XU LY"
 
-            # 14.10. Ve luoi camera
+            # 15.10. Ve luoi camera
             camera_view = geo.annotate_camera(
                 frame,
                 detected,
                 H
             )
 
-            # 14.11. Tao hai khung
+            # 15.11. Tao hai khung
             display_status = ai_status.replace(
                 "DANG XU LY ",
                 ""
@@ -1361,26 +1528,37 @@ def main():
                 )
             )
 
-            right = make_panel(
-                virtual_frame,
-                (
-                    "BAN CO AO - "
-                    + display_status
+            if tracker.preview is not None:
+                preview_number, preview_frame, _, _ = tracker.preview
+                right = make_panel(
+                    preview_frame, f"XEM TAM - LUOT {preview_number} - C DE XAC NHAN"
                 )
-            )
+            else:
+                right = make_panel(
+                    virtual_frame, "BAN CO AO - " + display_status
+                )
 
-            # 14.12. Ghep giao dien
-            combined = np.hstack(
-                (left, right)
-            )
+            # 15.12. Ghep giao dien
+            combined = np.vstack((np.hstack((left, right)), tracker.footer()))
 
             cv2.imshow(
                 WINDOW_NAME,
                 combined
             )
 
-            # 14.13. Phim thoat
+            # 15.13. Phim thoat
             key = cv2.waitKey(1) & 0xFF
+
+            if key in (ord("p"), ord("P")):
+                tracker.toggle_preview()
+            elif key in (ord("c"), ord("C")):
+                confirmed = tracker.confirm_preview()
+                if confirmed is not None:
+                    virtual_frame, number = confirmed
+                    has_confirmed_board = True
+                    ai_status = f"XAC NHAN TAY - LUOT {number}"
+            elif key in (ord("r"), ord("R")):
+                tracker.reset()
 
             if key in (
                 ord("q"),
@@ -1424,7 +1602,7 @@ def main():
         )
 
 
-# 15. CHAY CHUONG TRINH
+# 16. CHAY CHUONG TRINH
 
 if __name__ == "__main__":
     main()
