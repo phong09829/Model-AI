@@ -12,6 +12,12 @@ import time
 from datetime import datetime
 from uuid import uuid4
 from pathlib import Path
+import virtual_board as vb
+from move_display import (
+    SIDEBAR_WIDTH,
+    create_move_sidebar
+)
+
 
 import cv2
 import numpy as np
@@ -19,8 +25,10 @@ import numpy as np
 import live_geometry as geo
 import virtual_board as vb
 from move_detector import detect_move, read_board_csv as read_move_csv, print_result
+from move_rules import check_piece_move 
+from check_tuong import validate_move_with_check
 
-from predict_board import BoardPredictor
+from predict_board_optimized import BoardPredictor
 from board_optimizer import (
     read_top3_csv,
     optimize_board,
@@ -112,7 +120,7 @@ ANNOTATED_PATH = (
 
 DEBUG_DIR = BASE / "runs" / "live_debug"
 MOVE_DIR = BASE / "runs" / "moves"
-STABLE_SCANS = 2
+STABLE_SCANS = 1
 
 
 # 4. XOAY ANH CAMERA
@@ -439,13 +447,13 @@ def create_checked_csv():
     # 11.2. Tim to hop nhan hop ly
     optimized = optimize_board(
         records,
-        strict_pawns=False
+        strict_pawns=True
     )
 
     # 11.3. Kiem tra rang buoc
     violations, counts = verify_results(
         optimized,
-        strict_pawns=False
+        strict_pawns=True
     )
 
     # Luon luu de xem lai de xuat
@@ -963,7 +971,8 @@ def recognize_frame(
 
 
 # 13. THEO DOI NUOC DI
-class MoveTracker:
+
+class MoveTracker:   
     def __init__(self):
         self.base = None
         self.base_unsure = set()
@@ -972,14 +981,50 @@ class MoveTracker:
         self.streak = 0
         self.latest = None
         self.preview = None
+        self.checked_color = None
         self.status = "CHO BAN CO MOC"
         self.last_move = "Chua co nuoc di"
         self.count = 0
+        self.last_event = None
+        self.last_event_at = None        
+        self.recent_moves = []
         self.history = MOVE_DIR / (
             datetime.now().strftime("moves_%Y%m%d_%H%M%S_")
             + uuid4().hex[:8] + ".jsonl"
         )
+    def load_recent_moves(self):
+        events = []
 
+        if not MOVE_DIR.exists():
+            return events
+
+        files = sorted(
+            MOVE_DIR.glob("moves_*.jsonl"),
+            key=lambda p: p.stat().st_mtime,
+            reverse=True
+        )
+
+        for path in files:
+            try:
+                with path.open("r", encoding="utf-8") as f:
+                    lines = f.readlines()
+
+                for line in reversed(lines):
+                    if not line.strip():
+                        continue
+
+                    item = json.loads(line)
+
+                    if item.get("status") in ("MOVE", "CAPTURE"):
+                        events.append(item)
+
+                    if len(events) >= 5:
+                        return list(reversed(events))
+
+            except (OSError, ValueError) as error:
+                print("LOI DOC LICH SU:", error, flush=True)
+
+        return list(reversed(events))
     def clear_pending(self):
         self.pending = None
         self.pending_unsure = set()
@@ -990,38 +1035,77 @@ class MoveTracker:
         self.base_unsure = set()
         self.preview = None
         self.latest = None
+        self.last_event = None
+        self.last_event_at = None
+        self.checked_color = None
         self.clear_pending()
         self.status = "DA RESET - CHO BAN CO MOC MOI"
         self.last_move = "Chua co nuoc di tu moc moi"
         print("DA RESET MOC; GIU NGUYEN LICH SU", flush=True)
 
     def observe(self, number, frame, board, unsure, accepted):
-        # Chi luu ma tran da qua bo toi uu; khong doc lai CSV cu.
+        print(
+            f"\nMOVE DEBUG | Luot {number} "
+            f"| accepted={accepted}",
+            flush=True
+        )
+
         if board is None or frame is None:
             self.latest = None
-            self.clear_pending()
-            self.status = "KHONG CO BAN CO DA TOI UU"
+            self.status = "KHONG CO DU LIEU BAN CO"
+            print("MOVE DEBUG: KHONG CO MA TRAN BAN CO", flush=True)
             return
+
         board = tuple(tuple(row) for row in board)
         unsure = set(unsure)
+
         self.latest = (number, frame, board, unsure)
+
         if self.preview is not None:
+            print("MOVE DEBUG: DANG O CHE DO XEM TAM", flush=True)
             return
+
+        if self.base is None:
+            if not accepted:
+                self.status = "CHO BAN CO MOC DU TIN CAY"
+                print("MOVE DEBUG: CHUA THE TAO BAN CO MOC", flush=True)
+                return
+
+            self.accept(number, board, unsure, "AUTO")
+            return
+
+        # So sanh ban co moi voi ban co moc
+        differences = []
+
+        for r in range(10):
+            for c in range(9):
+                old_piece = self.base[r][c]
+                new_piece = board[r][c]
+
+                if old_piece != new_piece:
+                    differences.append((r, c))
+
+                    print(
+                        f"THAY DOI r{r:02d}_c{c:02d}: "
+                        f"{old_piece} -> {new_piece}",
+                        flush=True
+                    )
+
+        print(
+            f"MOVE DEBUG: {len(differences)} o thay doi",
+            flush=True
+        )
+
         if not accepted:
-            self.clear_pending()
-            self.status = "CHUA XAC NHAN - P DE KIEM TRA"
+            self.status = "BAN CO CHUA DU TIN CAY"
+            print(
+                "MOVE DEBUG: LUOT BI REVIEW - CHUA GHI LICH SU",
+                flush=True
+            )
             return
-        if self.pending == board:
-            self.streak += 1
-            self.pending_unsure.update(unsure)
-        else:
-            self.pending = board
-            self.pending_unsure = set(unsure)
-            self.streak = 1
-        if self.streak < STABLE_SCANS:
-            self.status = f"CHO ON DINH {self.streak}/{STABLE_SCANS}"
-            return
-        self.accept(number, board, self.pending_unsure, "AUTO")
+
+        # Xu ly ngay, khong cho 2/2
+        self.accept(number, board, unsure, "AUTO")
 
     def accept(self, number, board, unsure, mode):
         if self.base is None:
@@ -1032,15 +1116,105 @@ class MoveTracker:
             return True
         result = detect_move(self.base, board, self.base_unsure, unsure)
         kind = result["status"]
+        # In ket qua phat hien nuoc di
+        print(
+            "MOVE DETECTOR:",
+            kind,
+            "|",
+            result.get("reason", ""),
+            flush=True
+        )
+
+        print(
+            "Quan:",
+            result.get("piece"),
+            "| Tu:",
+            result.get("from"),
+            "| Den:",
+            result.get("to"),
+            flush=True
+        )        
         if kind == "NO_CHANGE":
             self.base_unsure = set(unsure)
-            self.status = "BAN CO KHONG DOI"
+
+            if self.checked_color is not None:
+                self.status = (
+                    "CHIEU TUONG " +
+                    self.checked_color.upper()
+                )
+            else:
+                self.status = "BAN CO KHONG DOI"
+
             return True
         if kind not in ("MOVE", "CAPTURE"):
             self.status = kind + " - GIU MOC; P/C HOAC R"
             print("MOVE TRACKER:", kind, result["reason"], flush=True)
             return False
+        # 13.1. KIEM TRA LUAT DI CHUYEN CUA QUAN
+        move_check = check_piece_move(
+            self.base,
+            result["from"],
+            result["to"]
+        )
+        # Canh bao khi nguoi choi di sai luat
+        if not move_check["valid"]:
+            self.status = "CANH BAO: NUOC DI SAI LUAT"
+            self.last_move = str(move_check["reason"])
+
+            print(
+                "\nCANH BAO: NUOC DI SAI LUAT",
+                flush=True
+            )
+
+            print(
+                "Quan:",
+                result.get("piece"),
+                flush=True
+            )
+
+            print(
+                "Tu:",
+                result.get("from"),
+                "Den:",
+                result.get("to"),
+                flush=True
+            )
+
+            print(
+                "Ly do:",
+                move_check["reason"],
+                flush=True
+            )
+
+            return False
+        check_result = validate_move_with_check(
+            self.base,
+            board,
+            result["from"],
+            result["to"]
+        )
+
+        if not check_result["valid"]:
+            self.status = "SAI LUAT - CHUA GIAI CHIEU"
+            self.last_move = check_result["reason"]
+
+            print(
+                "CANH BAO:",
+                check_result["reason"],
+                flush=True
+            )
+            return False
+        print(
+            "MOVE TRACKER: NUOC DI HOP LE",
+            result["piece"],
+            result["from"],
+            "->",
+            result["to"],
+            flush=True
+        )
         entry = dict(result)
+        entry["check"] = check_result["check"]
+        entry["checked_color"] = check_result["checked_color"]
         entry.update(
             time=datetime.now().astimezone().isoformat(timespec="seconds"),
             scan=number, move_number=self.count + 1, confirmation=mode
@@ -1055,7 +1229,17 @@ class MoveTracker:
             print("LOI LUU NUOC DI:", error, flush=True)
             return False
         self.count += 1
-        self.base = board
+        self.last_event = entry
+        self.last_event_at = time.monotonic()
+        self.recent_moves.append(entry)
+        self.recent_moves = self.recent_moves[-5:]
+        print(
+            f"HIEN THI NUOC DI #{self.count}: "
+            f"{entry['piece']} "
+            f"{entry['from']} -> {entry['to']}",
+            flush=True
+        )
+        self.base = board    
         self.base_unsure = set(unsure)
         sr, sc = result["from"]
         dr, dc = result["to"]
@@ -1063,7 +1247,15 @@ class MoveTracker:
             f"#{self.count} {kind}: {result['piece']} "
             f"r{sr:02d}_c{sc:02d} -> r{dr:02d}_c{dc:02d}"
         )
-        self.status = "DA GHI MAU NUOC DI - " + mode
+        self.checked_color = check_result["checked_color"]
+
+        if self.checked_color is not None:
+            self.status = (
+                "CHIEU TUONG " +
+                self.checked_color.upper()
+            )
+        else:
+            self.status = "DA GHI NUOC DI - " + mode
         print_result(result)
         print("DA LUU:", self.history, flush=True)
         return True
@@ -1092,7 +1284,11 @@ class MoveTracker:
         return frame, number
 
     def footer(self):
-        footer = np.full((88, PANEL_WIDTH * 2, 3), 35, dtype=np.uint8)
+        footer = np.full(
+            (88, PANEL_WIDTH * 2 + SIDEBAR_WIDTH, 3),
+            35,
+            dtype=np.uint8
+        )
         cv2.putText(footer, "NUOC DI: " + self.status, (15, 22), FONT,
                     0.52, (0, 220, 255), 1, cv2.LINE_AA)
         cv2.putText(footer, self.last_move, (15, 46), FONT,
@@ -1193,8 +1389,77 @@ def handle_results(
                 move_board,
                 move_unsure
             ) = result
+            # Kiem tra nuoc di du cac o khac co canh bao
+            can_accept_move = False
 
-            tracker.observe(number, preview_frame, move_board, move_unsure, False)
+            if (
+                tracker.base is not None
+                and move_board is not None
+                and preview_frame is not None
+                and "sua nhan duoi" in reason
+                and "Qua nhieu UNSURE" not in reason
+                and "du phong" not in reason
+            ):
+                # Tim cac vi tri thay doi so voi ban co moc
+                differences = []
+
+                for r in range(10):
+                    for c in range(9):
+                        if tracker.base[r][c] != move_board[r][c]:
+                            differences.append((r, c))
+
+                # Chi xem xet khi thay doi dung hai vi tri
+                if len(differences) == 2:
+                    changed_positions = set(differences)
+
+                    # Khong chap nhan neu o thay doi thieu tin cay
+                    if not (
+                        changed_positions & set(move_unsure)
+                    ):
+                        result = detect_move(
+                            tracker.base,
+                            move_board,
+                            tracker.base_unsure,
+                            move_unsure
+                        )
+
+                        if result["status"] in ("MOVE", "CAPTURE"):
+                            move_check = check_piece_move(
+                                tracker.base,
+                                result["from"],
+                                result["to"]
+                            )
+
+                            if move_check["valid"]:
+                                can_accept_move = True
+
+            if can_accept_move:
+                print(
+                    "MOVE DEBUG: NUOC DI DU TIN CAY - "
+                    "BO QUA CANH BAO O KHONG LIEN QUAN",
+                    flush=True
+                )
+
+                tracker.observe(
+                    number,
+                    preview_frame,
+                    move_board,
+                    move_unsure,
+                    True
+                )
+
+                virtual_frame = preview_frame
+                has_confirmed_board = True
+
+            else:
+                tracker.observe(
+                    number,
+                    preview_frame,
+                    move_board,
+                    move_unsure,
+                    False
+                )
+            
 
             # Neu chua tung co ban co hop le:
             # hien ban co tam de nguoi dung kiem tra.
@@ -1378,7 +1643,7 @@ def main():
 
         cv2.resizeWindow(
             WINDOW_NAME,
-            PANEL_WIDTH * 2,
+            PANEL_WIDTH * 2 + SIDEBAR_WIDTH,
             PANEL_HEIGHT + HEADER_HEIGHT + 88
         )
 
@@ -1539,8 +1804,19 @@ def main():
                 )
 
             # 15.12. Ghep giao dien
-            combined = np.vstack((np.hstack((left, right)), tracker.footer()))
+            sidebar = create_move_sidebar(
+                tracker,
+                PANEL_HEIGHT,
+                HEADER_HEIGHT
+            )
 
+            combined_top = np.hstack(
+                (left, right, sidebar)
+            )
+
+            combined = np.vstack(
+                (combined_top, tracker.footer())
+            )
             cv2.imshow(
                 WINDOW_NAME,
                 combined

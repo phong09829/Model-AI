@@ -1,0 +1,1 @@
+{"status": "CAPTURE", "piece": "xe_do", "from": [9, 1], "to": [0, 1], "captured": "xe_den", "changed_positions": [[0, 1], [9, 1]], "uncertain_positions": [[1, 6]], "reason": "Phat hien mau thay doi; chua kiem tra luat di quan", "time": "2026-12-27T15:07:56+07:00", "scan": 5, "move_number": 1, "confirmation": "AUTO"}

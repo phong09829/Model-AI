@@ -22,6 +22,8 @@ BASE = Path(__file__).resolve().parents[1]
 OUTPUT_DIR = BASE / "runs" / "predictions"
 
 EMPTY_LABEL = "trong"
+GENERAL_LABELS = ("tuong_do", "tuong_den")
+
 FALLBACK_PROB = 0.000001
 COST_SCALE = 10000
 INF = 10**18
@@ -42,74 +44,65 @@ OUTPUT_FIELDS = [
 
 # 3. DOC TOP 3 CUA 90 VI TRI
 def read_top3_csv(path):
+    path = Path(path)
+
     if not path.is_file():
         raise FileNotFoundError(path)
 
     records = []
     seen = set()
 
+    required = {
+        "row", "col", "label", "confidence", "status",
+        "top1_label", "top1_prob",
+        "top2_label", "top2_prob",
+        "top3_label", "top3_prob",
+    }
+
     with path.open(
-        "r",
-        newline="",
-        encoding="utf-8-sig"
+        "r", newline="", encoding="utf-8-sig"
     ) as file:
         reader = csv.DictReader(file)
 
-        required = {
-            "row",
-            "col",
-            "label",
-            "confidence",
-            "status",
-            "top1_label",
-            "top1_prob",
-            "top2_label",
-            "top2_prob",
-            "top3_label",
-            "top3_prob",
-        }
-
-        if not required.issubset(set(reader.fieldnames or [])):
-            raise ValueError("CSV thieu cot bat buoc")
+        if not required.issubset(
+            set(reader.fieldnames or [])
+        ):
+            raise ValueError(
+                "CSV Top 3 thieu cot bat buoc"
+            )
 
         for item in reader:
             row = int(item["row"])
             col = int(item["col"])
 
-            if not (
-                0 <= row < ROWS
-                and 0 <= col < COLS
-            ):
+            if not (0 <= row < ROWS and 0 <= col < COLS):
                 raise ValueError(
-                    f"Vi tri khong hop le: {row}, {col}"
+                    f"Toa do sai: r{row:02d}_c{col:02d}"
                 )
 
             if (row, col) in seen:
                 raise ValueError(
-                    f"Vi tri bi trung: {row}, {col}"
+                    f"Trung toa do: r{row:02d}_c{col:02d}"
                 )
 
             seen.add((row, col))
-
             candidates = {}
 
-            for rank in range(1, 4):
+            for rank in (1, 2, 3):
                 label = (
                     item[f"top{rank}_label"]
-                    .strip()
-                    .lower()
+                    .strip().lower()
                 )
-
                 prob = float(
                     item[f"top{rank}_prob"]
                 )
 
                 if label not in VALID_LABELS:
                     raise ValueError(
-                        f"Nhãn không hợp lệ: {label}"
+                        f"Nhan khong hop le: {label}"
                     )
 
-                if not 0 <= prob <= 1:
+                if not math.isfinite(prob) or not 0 <= prob <= 1:
                     raise ValueError(
                         f"Xac suat khong hop le: {prob}"
                     )
@@ -122,17 +115,17 @@ def read_top3_csv(path):
             original_label = (
                 item["label"].strip().lower()
             )
+            confidence = float(item["confidence"])
 
             if original_label not in VALID_LABELS:
                 raise ValueError(
-                    f"Nhãn gốc không hợp lệ: {original_label}"
+                    f"Nhan goc khong hop le: {original_label}"
                 )
 
-            confidence = float(
-                item["confidence"]
-            )
-
-            if not 0 <= confidence <= 1:
+            if (
+                not math.isfinite(confidence)
+                or not 0 <= confidence <= 1
+            ):
                 raise ValueError(
                     "Confidence khong hop le"
                 )
@@ -142,32 +135,25 @@ def read_top3_csv(path):
                 "col": col,
                 "label": original_label,
                 "confidence": confidence,
-                "status": (
-                    item["status"].strip().upper()
-                ),
+                "status": item["status"].strip().upper(),
                 "candidates": candidates,
             })
 
     if len(records) != ROWS * COLS:
         raise ValueError(
-            f"Can 90 vi tri, hien co {len(records)}"
+            f"Can {ROWS * COLS} vi tri, "
+            f"hien co {len(records)}"
         )
 
     return sorted(
         records,
-        key=lambda item: (
-            item["row"],
-            item["col"]
-        )
+        key=lambda x: (x["row"], x["col"])
     )
 
 
 # 4. KIEM TRA VI TRI QUAN CO
 def valid_position(
-    label,
-    row,
-    col,
-    strict_pawns=False
+    label, row, col, strict_pawns=False
 ):
     if label not in VALID_LABELS:
         return False
@@ -183,16 +169,14 @@ def valid_position(
         color = label.rsplit("_", 1)[-1]
 
         if not is_valid_pawn_position(
-            row,
-            col,
-            color
+            row, col, color
         ):
             return False
 
     return True
 
 
-# 5. SO LUONG TOI DA CUA MOI NHAN
+# 5. GIOI HAN SO LUONG QUAN
 def get_label_limits():
     limits = {
         EMPTY_LABEL: ROWS * COLS
@@ -206,20 +190,20 @@ def get_label_limits():
     return limits
 
 
-# 6. TAO CANH CHO THUAT TOAN
+# 6. TAO CANH DO THI
 def add_edge(graph, start, end, capacity, cost):
     forward = [
         end,
         len(graph[end]),
         capacity,
-        cost
+        cost,
     ]
 
     backward = [
         start,
         len(graph[start]),
         0,
-        -cost
+        -cost,
     ]
 
     graph[start].append(forward)
@@ -228,12 +212,31 @@ def add_edge(graph, start, end, capacity, cost):
     return forward
 
 
-# 7. TIM TO HOP NHAN CO TONG CHI PHI NHO NHAT
+# 7. TAO CANH CO GIOI HAN TOI THIEU
+def add_lower_bound_edge(
+    graph, demands, start, end,
+    minimum, maximum, cost
+):
+    if minimum < 0 or maximum < minimum:
+        raise ValueError(
+            "Gioi han luong khong hop le"
+        )
+
+    demands[start] -= minimum
+    demands[end] += minimum
+
+    return add_edge(
+        graph,
+        start,
+        end,
+        maximum - minimum,
+        cost
+    )
+
+
+# 8. THUAT TOAN MIN COST FLOW
 def min_cost_flow(
-    graph,
-    source,
-    sink,
-    required_flow
+    graph, source, sink, required_flow
 ):
     node_count = len(graph)
     potentials = [0] * node_count
@@ -282,7 +285,8 @@ def min_cost_flow(
 
         if distances[sink] == INF:
             raise RuntimeError(
-                "Khong tim duoc phuong an cho 90 vi tri"
+                "Khong tim duoc phuong an hop le. "
+                "Kiem tra Top 3 va vi tri Tuong."
             )
 
         for node in range(node_count):
@@ -296,13 +300,13 @@ def min_cost_flow(
             parent = previous_node[node]
             edge_index = previous_edge[node]
 
+            if parent < 0:
+                raise RuntimeError(
+                    "Loi duong di trong do thi"
+                )
+
             edge = graph[parent][edge_index]
-
-            augment = min(
-                augment,
-                edge[2]
-            )
-
+            augment = min(augment, edge[2])
             node = parent
 
         node = sink
@@ -315,11 +319,9 @@ def min_cost_flow(
             reverse_index = edge[1]
 
             edge[2] -= augment
-
             graph[node][reverse_index][2] += augment
 
             total_cost += augment * edge[3]
-
             node = parent
 
         total_flow += augment
@@ -327,11 +329,67 @@ def min_cost_flow(
     return total_cost
 
 
-# 8. TOI UU TOAN BO 90 VI TRI
-def optimize_board(records, strict_pawns=False):
+# 9. KIEM TRA TOP 3 CO TUONG HOP LE
+def check_general_candidates(
+    records, strict_pawns=False
+):
+    for general in GENERAL_LABELS:
+        positions = []
+
+        for item in records:
+            probability = item["candidates"].get(
+                general, 0.0
+            )
+
+            if probability <= 0:
+                continue
+
+            if valid_position(
+                general,
+                item["row"],
+                item["col"],
+                strict_pawns
+            ):
+                positions.append(
+                    (item["row"], item["col"])
+                )
+
+        if not positions:
+            raise ValueError(
+                f"Khong tim thay {general} "
+                "trong Top 3 tai vi tri hop le. "
+                "Khong tu tao nhan Tuong."
+            )
+
+
+# 10. TOI UU TOAN BO BAN CO
+def optimize_board(
+    records,
+    strict_pawns=False,
+    require_generals=True
+):
+    if len(records) != ROWS * COLS:
+        raise ValueError(
+            "Can du 90 vi tri de toi uu"
+        )
+
+    positions = [
+        (int(item["row"]), int(item["col"]))
+        for item in records
+    ]
+
+    if len(set(positions)) != ROWS * COLS:
+        raise ValueError(
+            "Du lieu co toa do trung"
+        )
+
+    if require_generals:
+        check_general_candidates(
+            records, strict_pawns
+        )
+
     limits = get_label_limits()
     labels = list(limits.keys())
-
     number_of_cells = len(records)
 
     source = 0
@@ -339,10 +397,13 @@ def optimize_board(records, strict_pawns=False):
     label_start = cell_start + number_of_cells
     sink = label_start + len(labels)
 
+    super_source = sink + 1
+    super_sink = sink + 2
+
     graph = [
-        []
-        for _ in range(sink + 1)
+        [] for _ in range(super_sink + 1)
     ]
+    demands = [0] * len(graph)
 
     label_nodes = {
         label: label_start + index
@@ -351,22 +412,18 @@ def optimize_board(records, strict_pawns=False):
 
     candidate_edges = []
 
+    # 10.1. Moi o bat buoc nhan dung mot nhan
     for index, item in enumerate(records):
         cell_node = cell_start + index
 
         add_edge(
-            graph,
-            source,
-            cell_node,
-            1,
-            0
+            graph, source, cell_node, 1, 0
         )
 
         options = dict(item["candidates"])
 
-        # Phuong an trong du phong giup thuat toan
-        # co ket qua khi cac nhan quan vi pham luat.
-        # Xac suat rat nho de han che su dung.
+        # Du phong o trong khi moi nhan quan
+        # deu vi pham gioi han hoac vi tri.
         if EMPTY_LABEL not in options:
             options[EMPTY_LABEL] = FALLBACK_PROB
 
@@ -381,13 +438,20 @@ def optimize_board(records, strict_pawns=False):
             ):
                 continue
 
-            probability = max(
-                probability,
-                FALLBACK_PROB
+            # Khong ep mot Tuong co xac suat 0.
+            if (
+                label in GENERAL_LABELS
+                and probability <= 0
+            ):
+                continue
+
+            effective_prob = max(
+                probability, FALLBACK_PROB
             )
 
             cost = round(
-                -math.log(probability) * COST_SCALE
+                -math.log(effective_prob)
+                * COST_SCALE
             )
 
             edge = add_edge(
@@ -399,42 +463,98 @@ def optimize_board(records, strict_pawns=False):
             )
 
             edges_for_cell.append(
-                (label, probability, edge)
+                (
+                    label,
+                    effective_prob,
+                    edge,
+                    (
+                        label == EMPTY_LABEL
+                        and label not in item["candidates"]
+                    )
+                )
             )
 
         if not edges_for_cell:
             raise RuntimeError(
-                "Khong co phuong an cho "
+                "Khong co nhan hop le cho "
                 f"r{item['row']:02d}_c{item['col']:02d}"
             )
 
         candidate_edges.append(edges_for_cell)
 
+    # 10.2. Gioi han quan cua tung loai
     for label, maximum in limits.items():
-        add_edge(
+        minimum = 0
+
+        if (
+            require_generals
+            and label in GENERAL_LABELS
+        ):
+            minimum = 1
+            maximum = 1
+
+        add_lower_bound_edge(
             graph,
+            demands,
             label_nodes[label],
             sink,
+            minimum,
             maximum,
             0
         )
 
-    min_cost_flow(
+    # 10.3. Bat buoc 90 o deu co nhan
+    add_lower_bound_edge(
         graph,
-        source,
+        demands,
         sink,
-        number_of_cells
+        source,
+        number_of_cells,
+        number_of_cells,
+        0
     )
 
+    # 10.4. Bien doi rang buoc toi thieu
+    # thanh bai toan luong cuc tieu chi phi
+    required_flow = 0
+
+    for node, demand in enumerate(demands):
+        if demand > 0:
+            add_edge(
+                graph,
+                super_source,
+                node,
+                demand,
+                0
+            )
+            required_flow += demand
+
+        elif demand < 0:
+            add_edge(
+                graph,
+                node,
+                super_sink,
+                -demand,
+                0
+            )
+
+    min_cost_flow(
+        graph,
+        super_source,
+        super_sink,
+        required_flow
+    )
+
+    # 10.5. Doc nhan duoc chon
     results = []
 
     for item, edges in zip(
-        records,
-        candidate_edges
+        records, candidate_edges
     ):
         selected = [
-            (label, probability)
-            for label, probability, edge in edges
+            (label, probability, fallback)
+            for label, probability, edge, fallback
+            in edges
             if edge[2] == 0
         ]
 
@@ -443,22 +563,20 @@ def optimize_board(records, strict_pawns=False):
                 "Loi xac dinh nhan toi uu"
             )
 
-        label, probability = selected[0]
+        label, probability, fallback = selected[0]
+        changed = label != item["label"]
 
-        changed = (
-            label != item["label"]
-        )
-
-        if (
-            label == EMPTY_LABEL
-            and probability <= FALLBACK_PROB
-        ):
+        if fallback:
             status = "REVIEW"
-            reason = "DUNG_PHUONG_AN_TRONG_DU_PHONG"
+            reason = (
+                "DUNG_PHUONG_AN_TRONG_DU_PHONG"
+            )
 
         elif changed:
             status = "REVIEW"
-            reason = "THAY_NHAN_DO_RANG_BUOC_TOAN_BAN"
+            reason = (
+                "THAY_NHAN_DO_RANG_BUOC_TOAN_BAN"
+            )
 
         elif item["status"] == "UNSURE":
             status = "UNSURE"
@@ -473,33 +591,76 @@ def optimize_board(records, strict_pawns=False):
             "col": item["col"],
             "original_label": item["label"],
             "original_confidence": round(
-                item["confidence"],
-                6
+                item["confidence"], 6
             ),
             "original_status": item["status"],
             "optimized_label": label,
             "optimized_probability": round(
-                probability,
-                6
+                probability, 6
             ),
             "optimized_status": status,
             "changed": int(changed),
             "reason": reason,
         })
 
+    # 10.6. Xac nhan lai rang buoc
+    violations, _ = verify_results(
+        results,
+        strict_pawns=strict_pawns,
+        require_generals=require_generals
+    )
+
+    if violations:
+        raise RuntimeError(
+            "Ket qua toi uu khong hop le: "
+            + "; ".join(violations[:5])
+        )
+
     return results
 
 
-# 9. KIEM TRA KET QUA TOI UU
-def verify_results(results, strict_pawns=False):
+# 11. KIEM TRA KET QUA TOI UU
+def verify_results(
+    results,
+    strict_pawns=False,
+    require_generals=True
+):
     counts = Counter()
     limits = get_label_limits()
     violations = []
+    seen = set()
+
+    if len(results) != ROWS * COLS:
+        violations.append(
+            f"Chi co {len(results)}/{ROWS * COLS} o"
+        )
 
     for item in results:
         label = item["optimized_label"]
-        row = item["row"]
-        col = item["col"]
+        row = int(item["row"])
+        col = int(item["col"])
+
+        if (
+            not 0 <= row < ROWS
+            or not 0 <= col < COLS
+        ):
+            violations.append(
+                f"Toa do sai: {row}, {col}"
+            )
+            continue
+
+        if (row, col) in seen:
+            violations.append(
+                f"Trung toa do: {row}, {col}"
+            )
+
+        seen.add((row, col))
+
+        if label not in limits:
+            violations.append(
+                f"Nhan khong hop le: {label}"
+            )
+            continue
 
         if label != EMPTY_LABEL:
             counts[label] += 1
@@ -520,11 +681,25 @@ def verify_results(results, strict_pawns=False):
                 f"{label}: {count}/{limits[label]}"
             )
 
+    if require_generals:
+        for general in GENERAL_LABELS:
+            if counts[general] != 1:
+                violations.append(
+                    f"{general}: {counts[general]}/1"
+                )
+
     return violations, counts
 
 
-# 10. LUU KET QUA RA CSV RIENG
+# 12. LUU KET QUA CSV
 def save_results(path, results):
+    path = Path(path)
+
+    path.parent.mkdir(
+        parents=True,
+        exist_ok=True
+    )
+
     with path.open(
         "w",
         newline="",
@@ -539,8 +714,10 @@ def save_results(path, results):
         writer.writerows(results)
 
 
-# 11. IN BAO CAO SO SANH
-def print_report(results, counts, violations, path):
+# 13. IN BAO CAO
+def print_report(
+    results, counts, violations, path
+):
     changed = [
         item
         for item in results
@@ -550,18 +727,9 @@ def print_report(results, counts, violations, path):
     review = [
         item
         for item in results
-        if item["optimized_status"] in (
-            "UNSURE",
-            "REVIEW"
-        )
+        if item["optimized_status"]
+        in ("UNSURE", "REVIEW")
     ]
-
-    raw_piece_count = sum(
-        item["original_label"] != EMPTY_LABEL
-        for item in results
-    )
-
-    optimized_piece_count = sum(counts.values())
 
     fallback = [
         item
@@ -570,77 +738,56 @@ def print_report(results, counts, violations, path):
         == "DUNG_PHUONG_AN_TRONG_DU_PHONG"
     ]
 
-    print("=" * 60)
-    print("TOI UU NHAN DIEN TOAN BAN CO")
-    print("=" * 60)
+    raw_pieces = sum(
+        item["original_label"] != EMPTY_LABEL
+        for item in results
+    )
+
+    print("=" * 55)
+    print("TOI UU NHAN DIEN BAN CO TUONG")
+    print("=" * 55)
 
     print("Tong vi tri:", len(results))
-    print("So quan ban dau:", raw_piece_count)
-    print("So quan sau toi uu:", optimized_piece_count)
+    print("So quan CNN:", raw_pieces)
+    print("So quan sau toi uu:", sum(counts.values()))
+    print("Tuong do:", counts["tuong_do"])
+    print("Tuong den:", counts["tuong_den"])
+    print("Xe do:", counts["xe_do"])
+    print("Xe den:", counts["xe_den"])
     print("So o thay nhan:", len(changed))
     print("So o can xem lai:", len(review))
-    print("So o dung phuong an du phong:", len(fallback))
-    print("So vi pham rang buoc:", len(violations))
+    print("So o dung du phong:", len(fallback))
+    print("So vi pham:", len(violations))
 
-    print("\nCAC VI TRI THAY DOI")
-    print("-" * 60)
+    print("\nCAC VI TRI THAY NHAN")
 
     if not changed:
-        print("Khong thay doi nhan nao")
+        print("Khong co vi tri thay nhan")
 
     for item in changed:
-        position = (
-            f"r{item['row']:02d}_c{item['col']:02d}"
-        )
-
         print(
-            f"{position}: "
-            f"{item['original_label']} "
-            f"-> {item['optimized_label']} "
-            f"| {item['optimized_probability'] * 100:.1f}%"
-        )
-
-        print(
-            "  Ly do:",
-            item["reason"]
-        )
-
-    print("\nCAC VI TRI CAN XEM LAI")
-    print("-" * 60)
-
-    if not review:
-        print("Khong co vi tri can xem lai")
-
-    for item in review:
-        position = (
-            f"r{item['row']:02d}_c{item['col']:02d}"
-        )
-
-        print(
-            f"{position}: "
+            f"r{item['row']:02d}_c{item['col']:02d}: "
+            f"{item['original_label']} -> "
             f"{item['optimized_label']} "
-            f"| {item['optimized_status']}"
+            f"({item['optimized_probability'] * 100:.1f}%)"
         )
 
-    print("\nKET QUA KIEM TRA RANG BUOC")
-    print("-" * 60)
+    print("\nKET QUA KIEM TRA")
 
     if violations:
-        for message in violations:
-            print("VI PHAM:", message)
+        for violation in violations:
+            print("VI PHAM:", violation)
     else:
-        print("Khong phat hien vi pham rang buoc")
+        print("Khong vi pham rang buoc")
 
-    print("\nFILE KET QUA")
-    print(path)
-
-    print("\nLUU Y")
-    print("Day la ket qua de xuat, chua cap nhat ban co ao.")
-    print("Can doi chieu voi quan co that truoc khi su dung.")
-    print("=" * 60)
+    print("\nDA LUU:", path)
+    print(
+        "Luu y: Ket qua toi uu can duoc "
+        "doi chieu voi ban co that."
+    )
 
 
-# 12. CHUONG TRINH CHINH
+# 14. CHUONG TRINH CHINH
 def main():
     parser = argparse.ArgumentParser()
 
@@ -655,7 +802,16 @@ def main():
         action="store_true"
     )
 
+    parser.add_argument(
+        "--allow-missing-generals",
+        action="store_true"
+    )
+
     args = parser.parse_args()
+
+    require_generals = (
+        not args.allow_missing_generals
+    )
 
     input_path = (
         OUTPUT_DIR
@@ -672,17 +828,19 @@ def main():
 
         results = optimize_board(
             records,
-            strict_pawns=args.strict_pawns
+            strict_pawns=args.strict_pawns,
+            require_generals=require_generals
         )
 
         violations, counts = verify_results(
             results,
-            strict_pawns=args.strict_pawns
+            strict_pawns=args.strict_pawns,
+            require_generals=require_generals
         )
 
         if violations:
             raise RuntimeError(
-                "Ket qua toi uu van vi pham rang buoc"
+                "; ".join(violations)
             )
 
         save_results(output_path, results)
@@ -701,7 +859,9 @@ def main():
         KeyError
     ) as error:
         print("LOI:", error)
+        raise SystemExit(1)
 
 
+# 15. CHAY CHUONG TRINH
 if __name__ == "__main__":
     main()

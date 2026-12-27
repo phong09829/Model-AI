@@ -39,7 +39,7 @@ PIECE_CHARS = {
     "ma_do": "傌",
     "xe_do": "俥",
     "phao_do": "炮",
-    "tot_do": "兵",
+    "tot_do": "卒",
 
     "tuong_den": "將",
     "si_den": "士",
@@ -47,7 +47,7 @@ PIECE_CHARS = {
     "ma_den": "馬",
     "xe_den": "車",
     "phao_den": "砲",
-    "tot_den": "卒",
+    "tot_den": "兵",
 
     "trong": "",
 }

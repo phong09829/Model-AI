@@ -1,0 +1,1 @@
+{"status": "MOVE", "piece": "ma_do", "from": [7, 2], "to": [5, 3], "captured": null, "changed_positions": [[5, 3], [7, 2]], "uncertain_positions": [[3, 2]], "reason": "Phat hien mau thay doi; chua kiem tra luat di quan", "time": "2026-12-27T22:00:11+07:00", "scan": 8, "move_number": 1, "confirmation": "AUTO"}
