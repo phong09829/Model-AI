@@ -9,7 +9,7 @@
   "marker_method": "original",
   "marker_count": 3,
   "inliers": 12,
-  "rms_px": 0.5573827624320984,
+  "rms_px": 0.3709183931350708,
   "grid_inside": 90,
   "warp_width": 810,
   "warp_height": 896,

@@ -1,0 +1,1 @@
+{"status": "MOVE", "piece": "phao_den", "from": [2, 4], "to": [2, 1], "captured": null, "changed_positions": [[2, 1], [2, 4]], "uncertain_positions": [[3, 0], [3, 2]], "reason": "Phat hien mau thay doi; chua kiem tra luat di quan", "check": false, "checked_color": null, "time": "2026-12-28T16:40:07+07:00", "scan": 6, "move_number": 1, "confirmation": "AUTO_CONTEXT"}

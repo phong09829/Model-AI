@@ -5,7 +5,7 @@ import numpy as np
 import time 
 
 # 2. CAU HINH GIAO DIEN
-SIDEBAR_WIDTH = 340
+SIDEBAR_WIDTH = 440
 FONT = cv2.FONT_HERSHEY_SIMPLEX
 
 
@@ -61,7 +61,29 @@ def write_line(
         cv2.LINE_AA
     )
 
+def wrap_text(text, max_width, scale=0.50, thickness=1):
+    words = str(text).split()
+    lines = []
+    current = ""
 
+    for word in words:
+        test = (current + " " + word).strip()
+
+        width = cv2.getTextSize(
+            test, FONT, scale, thickness
+        )[0][0]
+
+        if width <= max_width:
+            current = test
+        else:
+            if current:
+                lines.append(current)
+            current = word
+
+    if current:
+        lines.append(current)
+
+    return lines
 # 5. TAO BANG THONG TIN NUOC DI
 def get_visible_event(tracker):
     event = getattr(tracker, "last_event", None)
@@ -123,32 +145,53 @@ def create_move_sidebar(
     else:
         status_color = (235, 235, 235)
 
-    # Hien thi trang thai
+    
+    # Lay trang thai day du, khong cat dau ...
+    status = str(tracker.status)
+
+    is_warning = (
+        "CHIEU TUONG" in status
+        or "SAI LUAT" in status
+        or "CHUA GIAI CHIEU" in status
+    )
+
+    status_color = (
+        (0, 0, 255)
+        if is_warning
+        else (235, 235, 235)
+    )
+
+    # Tang co chu trang thai
     write_line(
         panel,
         status,
-        16, 109,
-        0.45,
+        16, 100,
+        0.60,
         status_color,
-        2 if is_warning else 1
+        2
     )
-    
 
-    # Hien thi ly do sai luat
+    # Hien thi ly do sai luat tren nhieu dong
     if "SAI LUAT" in status or "CHUA GIAI CHIEU" in status:
         reason = str(tracker.last_move)
 
-        if len(reason) > 38:
-            reason = reason[:35] + "..."
-
-        write_line(
-            panel,
+        lines = wrap_text(
             reason,
-            16, 140,
-            0.42,
-            (0, 120, 255)
-        )   
+            SIDEBAR_WIDTH - 32,
+            0.50,
+            1
+        )
 
+        for i, line in enumerate(lines):
+            write_line(
+                panel,
+                line,
+                16,
+                132 + i * 23,
+                0.50,
+                (0, 165, 255),
+                1
+            )
     event = get_visible_event(tracker)
 
     # Hien thi nuoc di gan nhat
