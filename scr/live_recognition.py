@@ -12,7 +12,6 @@ import time
 from datetime import datetime
 from uuid import uuid4
 from pathlib import Path
-import virtual_board as vb
 from move_display import (
     SIDEBAR_WIDTH,
     create_move_sidebar
@@ -28,6 +27,7 @@ from move_detector import detect_move, read_board_csv as read_move_csv, print_re
 from move_rules import check_piece_move 
 from check_tuong import validate_move_with_check
 from context_validator import recover_board
+from context_one_scan import analyze_move, count_pieces
 from predict_board_optimized import BoardPredictor
 from board_optimizer import (
     read_top3_csv,
@@ -694,11 +694,14 @@ def recognize_frame(
                 continue
 
             try:
-                preview_frame, _, _ = (
-                    render_virtual_board(path)
-                )
-                if path == CHECKED_PATH:
-                    move_board, move_unsure = read_move_csv(path)
+                # Doc ca hinh anh va ma tran quan co
+                candidate_frame, _, _ = render_virtual_board(path)
+                candidate_board, candidate_unsure = read_move_csv(path)
+
+                preview_frame = candidate_frame
+                move_board = candidate_board
+                move_unsure = set(candidate_unsure)
+
                 break
 
             except Exception as error:
@@ -980,13 +983,45 @@ def recognize_frame(
 
 # 13. THEO DOI NUOC DI
 
-class MoveTracker:   
+class MoveTracker: 
+    # Kiem tra bat buoc co dung hai Tuong
+    def has_both_generals(self, board):
+
+        if board is None:
+            return False
+
+        # Kiem tra ma tran 10 x 9
+        if len(board) != 10:
+            return False
+
+        if any(len(row) != 9 for row in board):
+            return False
+
+        # Dem Tuong do va Tuong den
+        tuong_den = sum(
+            piece == "tuong_den"
+            for row in board
+            for piece in row
+        )
+
+        tuong_do = sum(
+            piece == "tuong_do"
+            for row in board
+            for piece in row
+        )
+
+        # Bat buoc moi ben co dung 1 Tuong
+        return tuong_den == 1 and tuong_do == 1
     def __init__(self):
         self.base = None
         self.base_unsure = set()
         self.pending = None
         self.pending_unsure = set()
         self.streak = 0
+        self.capture_candidate = None
+        self.capture_candidate_scan = None
+        self.capture_streak = 0
+
         self.latest = None
         self.preview = None
         self.checked_color = None
@@ -1033,10 +1068,152 @@ class MoveTracker:
                 print("LOI DOC LICH SU:", error, flush=True)
 
         return list(reversed(events))
+    # Xoa ung vien an quan dang cho
+    def clear_capture_candidate(self):
+        self.capture_candidate = None
+        self.capture_candidate_scan = None
+        self.capture_streak = 0
+
+    # Xoa trang thai dang cho
     def clear_pending(self):
         self.pending = None
         self.pending_unsure = set()
         self.streak = 0
+        self.clear_capture_candidate()
+
+    # Xac minh nuoc an quan khi co UNSURE
+    def try_confirm_uncertain_capture(
+        self,
+        number,
+        board,
+        unsure
+    ):
+        # 1. Phai co ban co moc va ban co moi
+        if self.base is None or board is None:
+            self.clear_capture_candidate()
+            return False
+
+        board = tuple(tuple(row) for row in board)
+        unsure = set(unsure)
+
+        # 2. Kiem tra ket qua ban dau
+        initial = detect_move(
+            self.base,
+            board,
+            self.base_unsure,
+            unsure
+        )
+
+        if (
+            initial["status"] != "REVIEW"
+            or initial.get("reason")
+            != "O nguon hoac o dich chua du tin cay"
+        ):
+            self.clear_capture_candidate()
+            return False
+
+        # 3. Tim ung vien nuoc an quan
+        # Bo qua UNSURE chi de phan tich ung vien
+        candidate = detect_move(
+            self.base,
+            board,
+            (),
+            ()
+        )
+
+        if candidate["status"] != "CAPTURE":
+            self.clear_capture_candidate()
+            return False
+
+        source = candidate["from"]
+        destination = candidate["to"]
+        moving_piece = candidate["piece"]
+        captured_piece = candidate["captured"]
+
+        # 4. Kiem tra quan di va quan bi an
+        if (
+            moving_piece is None
+            or captured_piece is None
+            or moving_piece.rsplit("_", 1)[-1]
+            == captured_piece.rsplit("_", 1)[-1]
+        ):
+            self.clear_capture_candidate()
+            return False
+
+        # 5. Kiem tra luat di chuyen
+        move_check = check_piece_move(
+            self.base,
+            source,
+            destination
+        )
+
+        # 6. Kiem tra chieu Tuong
+        check_result = validate_move_with_check(
+            self.base,
+            board,
+            source,
+            destination
+        )
+
+        if (
+            not move_check["valid"]
+            or not check_result["valid"]
+        ):
+            self.clear_capture_candidate()
+            return False
+
+        # 7. Tao dau hieu nuoc an quan
+        signature = (
+            source,
+            destination,
+            moving_piece,
+            captured_piece,
+            board
+        )
+
+        # 8. Dem hai luot quet doc lap
+        if self.capture_candidate == signature:
+            if self.capture_candidate_scan != number:
+                self.capture_streak += 1
+                self.capture_candidate_scan = number
+        else:
+            self.capture_candidate = signature
+            self.capture_candidate_scan = number
+            self.capture_streak = 1
+
+        print(
+            "XAC MINH AN QUAN CO UNSURE:",
+            f"{self.capture_streak}/2",
+            moving_piece,
+            source,
+            "->",
+            destination,
+            "AN",
+            captured_piece,
+            flush=True
+        )
+
+        # 9. Chua du hai luot thi khong ghi
+        if self.capture_streak < 2:
+            self.status = "CHO XAC MINH AN QUAN 1/2"
+            return False
+
+        # 10. Chi mien UNSURE o nguon va dich
+        trusted = {
+            source,
+            destination
+        }
+
+        self.clear_capture_candidate()
+
+        # 11. Quay lai ham accept de ghi lich su
+        return self.accept(
+            number,
+            board,
+            unsure - trusted,
+            "AUTO_CAPTURE_CONTEXT",
+            trusted_capture_positions=trusted
+        )
 
     def reset(self):
         self.base = None
@@ -1059,6 +1236,7 @@ class MoveTracker:
         )
 
         if board is None or frame is None:
+            self.clear_capture_candidate()
             self.latest = None
             self.status = "KHONG CO DU LIEU BAN CO"
             print("MOVE DEBUG: KHONG CO MA TRAN BAN CO", flush=True)
@@ -1074,23 +1252,20 @@ class MoveTracker:
             return
 
         if self.base is None:
-            if not accepted:
-                self.status = "CHUA CO MOC - NHAN P ROI C"
 
-                print(
-                    "MOVE DEBUG: CHUA CO BAN CO MOC",
-                    flush=True
-                )
-                print(
-                    "NHAN P DE XEM TAM, C DE XAC NHAN "
-                    "NEU BAN CO DUNG",
-                    flush=True
-                )
-                return
+            self.status = "CHUA CO MOC - NHAN P ROI C"
 
-            # Tao ban co moc khi AI du tin cay
-            self.accept(number, board, unsure, "AUTO")
-            return
+            print(
+                "MOVE DEBUG: CHUA CO BAN CO MOC",
+                flush=True
+            )
+
+            print(
+                "NHAN P DE XEM TAM, C DE XAC NHAN",
+                flush=True
+            )
+
+            return False
 
         # So sanh ban co moi voi ban co moc
         differences = []
@@ -1114,30 +1289,191 @@ class MoveTracker:
             flush=True
         )
 
+        # Kiem tra luot REVIEW
         if not accepted:
-            self.status = "BAN CO CHUA DU TIN CAY"
+
+            # Thu xac minh nuoc an quan co UNSURE
+            if self.try_confirm_uncertain_capture(
+                number,
+                board,
+                unsure
+            ):
+                return True
+
+            # Giu ban co moc neu CNN chua xac minh duoc nuoc di
+            if self.capture_streak == 0:
+                self.status = (
+                    "DA CO MOC - CNN CHUA XAC MINH NUOC DI"
+                )
             print(
                 "MOVE DEBUG: LUOT BI REVIEW - CHUA GHI LICH SU",
                 flush=True
             )
-            return
 
-        # Xu ly ngay, khong cho 2/2
-        self.accept(number, board, unsure, "AUTO")
+            return False
 
-    def accept(self, number, board, unsure, mode):
+        # Xu ly nuoc di du tin cay
+        return self.accept(
+            number,
+            board,
+            unsure,
+            "AUTO"
+        )
+
+    def accept(
+        self,
+        number,
+        board,
+        unsure,
+        mode,
+        trusted_capture_positions=()
+    ):
+
+        # 1. Kiem tra du hai Tuong truoc khi xac nhan
+        if not self.has_both_generals(board):
+
+            self.status = "THIEU TUONG - GIU BAN CO MOC"
+
+            print(
+                "CANH BAO: BAN CO MOI THIEU "
+                "TUONG DEN HOAC TUONG DO",
+                flush=True
+            )
+
+            print(
+                "KHONG CAP NHAT BAN CO MOC",
+                flush=True
+            )
+
+            print(
+                "KHONG GHI LICH SU NUOC DI",
+                flush=True
+            )
+
+            self.clear_capture_candidate()
+
+            return False
+
+        # 2. Kiem tra ban co moc hien tai
+        if (
+            self.base is not None
+            and not self.has_both_generals(self.base)
+        ):
+
+            self.status = "BAN CO MOC THIEU TUONG"
+
+            print(
+                "CANH BAO: BAN CO MOC KHONG HOP LE",
+                flush=True
+            )
+
+            return False
+
+        # 3. Tao ban co moc neu chua co
         if self.base is None:
-            self.base = board
+
+            # Kiem tra ban co truoc khi luu
+            try:
+                remaining, captured = count_pieces(board)
+
+            except ValueError as error:
+                self.status = "BAN CO MOC KHONG HOP LE"
+
+                print(
+                    "KHONG THE XAC NHAN BAN CO:",
+                    error,
+                    flush=True
+                )
+
+                return False
+
+            # Luu ban co da xac nhan
+            self.base = tuple(
+                tuple(row)
+                for row in board
+            )
+
             self.base_unsure = set(unsure)
-            self.status = "DA LUU BAN CO MOC - " + mode
-            print(self.status, flush=True)
+
+            self.status = (
+                "BAN CO DA XAC NHAN - " + mode
+            )
+
+            # In tong so quan
+            print(
+                "\nBAN CO MOC DA DUOC XAC NHAN",
+                flush=True
+            )
+
+            print(
+                "Tong quan con tren ban:",
+                sum(remaining.values()),
+                flush=True
+            )
+
+            print(
+                "Tong quan thieu so voi 32 quan:",
+                sum(captured.values()),
+                flush=True
+            )
+
+            # In so quan con lai
+            print(
+                "SO QUAN CON LAI:",
+                flush=True
+            )
+
+            for piece in sorted(remaining):
+                print(
+                    f"  {piece}: {remaining[piece]}",
+                    flush=True
+                )
+
+            # In so quan da thieu
+            print(
+                "SO QUAN DA THIEU:",
+                flush=True
+            )
+
+            for piece in sorted(captured):
+                if captured[piece] > 0:
+                    print(
+                        f"  {piece}: {captured[piece]}",
+                        flush=True
+                    )
+
             return True
         print(
             "DANG KIEM TRA NUOC DI VOI BAN CO MOC",
             flush=True
         )
-        result = detect_move(self.base, board, self.base_unsure, unsure)
+        # Lay cac o an quan da duoc xac minh
+        trusted = set(trusted_capture_positions)
+
+        # Chi loai UNSURE tai cac o da xac minh
+        result = detect_move(
+            self.base,
+            board,
+            set(self.base_unsure) - trusted,
+            set(unsure) - trusted
+        )
+
         kind = result["status"]
+
+        # REVIEW do UNSURE thi thu xac minh CAPTURE
+        if kind == "REVIEW" and not trusted:
+            return self.try_confirm_uncertain_capture(
+                number,
+                board,
+                unsure
+            )
+
+        # Xoa ung vien khi khong phai CAPTURE da xac minh
+        if (
+            kind != "CAPTURE"
+            or mode != "AUTO_CAPTURE_CONTEXT"
+        ):
+            self.clear_capture_candidate()
         # In ket qua phat hien nuoc di
         print(
             "MOVE DETECTOR:",
@@ -1298,17 +1634,51 @@ class MoveTracker:
             self.status = "CHUA CO KET QUA TOI UU DE XEM"
 
     def confirm_preview(self):
+
+        # Can mo xem tam bang P truoc
         if self.preview is None:
-            self.status = "NHAN P ROI KIEM TRA BAN CO TRUOC"
+            self.status = "NHAN P DE XEM TAM TRUOC"
             return None
+
         number, frame, board, _ = self.preview
-        # C nghia la nguoi dung da doi chieu tat ca 90 o trong anh tam.
-        if not self.accept(number, board, set(), "MANUAL"):
+
+        # Xac nhan ban co da xem
+        if not self.accept(
+            number,
+            board,
+            set(),
+            "MANUAL"
+        ):
             return None
+
         self.preview = None
         self.clear_pending()
-        return frame, number
 
+        # Ve tu ban co da xac nhan
+        image = vb.create_virtual_board(
+            self.base,
+            set()
+        )
+
+        confirmed_frame = cv2.cvtColor(
+            np.asarray(image),
+            cv2.COLOR_RGB2BGR
+        )
+
+        # Cap nhat trang thai moi nhat
+        self.latest = (
+            number,
+            confirmed_frame,
+            self.base,
+            set()
+        )
+
+        print(
+            "DA XAC NHAN BAN CO BANG P/C",
+            flush=True
+        )
+
+        return confirmed_frame, number
     def footer(self):
         footer = np.full(
             (88, PANEL_WIDTH * 2 + SIDEBAR_WIDTH, 3),
@@ -1343,6 +1713,201 @@ def handle_results(
 
         kind = result[0]
 
+        # 14.0. NHAN DIEN NUOC DI TRONG MOT LUOT
+        if (
+            kind in ("OK", "REVIEW")
+            and tracker.base is not None
+            and tracker.preview is None
+            and tracker.has_both_generals(tracker.base)
+        ):
+
+            number = result[1]
+
+            try:
+
+                # Phan tich CNN + ban co moc + luat co
+                analysis = analyze_move(
+                    tracker.base,
+                    TOP3_PATH
+                )
+
+                status = analysis["status"]
+
+                print(
+                    "CONTEXT:",
+                    status,
+                    analysis.get("reason", ""),
+                    flush=True
+                )
+
+                # 14.0A. NUOC DI HOP LE
+                if status == "VALID":
+
+                    source = analysis["source"]
+                    destination = analysis["destination"]
+
+                    confirmed = tracker.accept(
+                        number,
+                        analysis["board"],
+                        set(),
+                        "AUTO_CONTEXT",
+                        trusted_capture_positions={
+                            source,
+                            destination
+                        }
+                    )
+
+                    
+                    if confirmed:
+
+                        # Xoa ung vien an quan dang cho
+                        tracker.clear_capture_candidate()
+
+                        # Giu thong bao chieu Tuong neu co
+                        ai_status = (
+                            f"DA GHI NUOC DI - LUOT {number}"
+                        )
+
+                        print(
+                            "NUOC DI HOP LE:",
+                            analysis["piece"],
+                            source,
+                            "->",
+                            destination,
+                            flush=True
+                        )
+
+                # 14.0B. NUOC DI SAI LUAT
+                elif status == "ILLEGAL":
+
+                    tracker.status = (
+                        "CANH BAO: NUOC DI SAI LUAT"
+                    )
+
+                    tracker.last_move = (
+                        str(analysis["reason"])
+                    )
+
+                    ai_status = (
+                        "NUOC DI SAI LUAT - GIU BAN CO MOC"
+                    )
+
+                    print(
+                        "\nCANH BAO: NUOC DI SAI LUAT",
+                        flush=True
+                    )
+
+                    print(
+                        "Quan:",
+                        analysis["piece"],
+                        flush=True
+                    )
+
+                    print(
+                        "Tu:",
+                        analysis["source"],
+                        "Den:",
+                        analysis["destination"],
+                        flush=True
+                    )
+
+                    print(
+                        "Ly do:",
+                        analysis["reason"],
+                        flush=True
+                    )
+
+                    print(
+                        "KHONG CAP NHAT BAN CO",
+                        flush=True
+                    )
+
+                # 14.0C. CHUA XAC MINH DUOC NUOC DI
+                else:
+
+                    tracker.status = (
+                        "DA CO BAN CO MOC - CHUA XAC MINH "
+                        "NUOC DI MOI"
+                    )
+
+                    ai_status = (
+                        "GIU BAN CO DA XAC NHAN"
+                    )
+
+                    print(
+                        "GIU BAN CO MOC:",
+                        analysis.get("reason", ""),
+                        flush=True
+                    )
+
+            except (
+                OSError,
+                ValueError,
+                KeyError,
+                TypeError
+            ) as error:
+
+                tracker.status = (
+                    "DA CO BAN CO MOC - LOI PHAN TICH CNN"
+                )
+
+                ai_status = (
+                    "GIU BAN CO MOC"
+                )
+
+                print(
+                    "LOI CONTEXT:",
+                    error,
+                    flush=True
+                )
+
+            # Luon ve tu ban co da xac nhan
+            image = vb.create_virtual_board(
+                tracker.base,
+                set()
+            )
+
+            # Chuyen anh PIL sang OpenCV BGR
+            virtual_frame = cv2.cvtColor(
+                np.asarray(image),
+                cv2.COLOR_RGB2BGR
+            )
+
+            # Dong bo ban co ao va du lieu xem tam
+            tracker.latest = (
+                number,
+                virtual_frame,
+                tracker.base,
+                set()
+            )
+
+            # Bao da co ban co moc hop le
+            has_confirmed_board = True
+
+
+            # Dem quan con tren ban va quan da thieu
+            remaining, captured = count_pieces(
+                tracker.base
+            )
+
+            total_remaining = sum(
+                remaining.values()
+            )
+
+            total_captured = sum(
+                captured.values()
+            )
+
+            print(
+                "THONG KE BAN CO:",
+                f"Con {total_remaining} quan",
+                f"| Thieu {total_captured} quan",
+                flush=True
+            )
+
+            # Da co moc thi khong xu ly REVIEW cu nua
+            continue
+
         # 14.1. Tien do
         if kind == "PROGRESS":
             ai_status = result[1]
@@ -1362,14 +1927,95 @@ def handle_results(
                 move_unsure
             ) = result
 
-            tracker.observe(number, new_frame, move_board, move_unsure, True)
-
-            virtual_frame = new_frame
-            has_confirmed_board = True
-
-            ai_status = (
-                f"DA XAC NHAN - LUOT {number}"
+            # Kiem tra nuoc di truoc khi hien thi
+            generals_ok = tracker.has_both_generals(
+                move_board
             )
+
+            accepted_move = False
+
+            # 2. Chi xu ly neu ban co du hai Tuong
+            if generals_ok:
+
+                accepted_move = tracker.observe(
+                    number,
+                    new_frame,
+                    move_board,
+                    move_unsure,
+                    True
+                )
+
+            else:
+
+                tracker.clear_capture_candidate()
+
+                tracker.status = (
+                    "THIEU TUONG - GIU BAN CO MOC"
+                )
+
+                print(
+                    "CANH BAO: BAN CO MOI "
+                    "THIEU TUONG DEN HOAC TUONG DO",
+                    flush=True
+                )
+
+            # 3. Neu nuoc di duoc xac nhan
+            if (
+                accepted_move
+                and tracker.has_both_generals(tracker.base)
+            ):
+
+                image = vb.create_virtual_board(
+                    tracker.base,
+                    set()
+                )
+
+                virtual_frame = cv2.cvtColor(
+                    np.asarray(image),
+                    cv2.COLOR_RGB2BGR
+                )
+
+                has_confirmed_board = True
+
+                ai_status = (
+                    f"DA XAC NHAN - LUOT {number}"
+                )
+
+            else:
+
+                # 4. Neu chua xac nhan, giu ban co moc
+                if tracker.has_both_generals(tracker.base):
+
+                    image = vb.create_virtual_board(
+                        tracker.base,
+                        set()
+                    )
+
+                    virtual_frame = cv2.cvtColor(
+                        np.asarray(image),
+                        cv2.COLOR_RGB2BGR
+                    )
+
+                    has_confirmed_board = True
+
+                    ai_status = "GIU BAN CO DA XAC NHAN"
+
+                else:
+
+                    # 5. Chua co moc hop le
+                    virtual_frame = create_waiting_frame()
+
+                    has_confirmed_board = False
+
+                    ai_status = (
+                        "CHO BAN CO CO DU HAI TUONG"
+                    )
+
+                print(
+                    "GIU BAN CO AO CU - "
+                    "CHUA XAC NHAN NUOC DI",
+                    flush=True
+                )
 
             print(
                 "\nNHAN DIEN THANH CONG",
@@ -1415,30 +2061,259 @@ def handle_results(
                 move_board,
                 move_unsure
             ) = result
-            # XAC MINH NGU CANH KHI CO DUOI 5 O UNSURE
-            can_accept_move = False
 
+            # Luu ban co tam de nguoi dung xem bang P
+            if (
+                tracker.base is None
+                and tracker.preview is None
+                and preview_frame is not None
+                and tracker.has_both_generals(move_board)
+            ):
+                tracker.latest = (
+                    number,
+                    preview_frame,
+                    tuple(tuple(row) for row in move_board),
+                    set(move_unsure)
+                )
+
+                tracker.status = (
+                    "CHUA CO MOC - NHAN P ROI C"
+                )
+
+            # Xac minh ngu canh neu can
+            can_accept_move = False
+            if (
+                tracker.base is not None
+                and move_board is not None
+                and tracker.has_both_generals(move_board)
+                and "sua nhan duoi" in reason.lower()
+            ):
+
+                # Tim cac o thay doi so voi ban co moc
+                differences = [
+                    (r, c)
+                    for r in range(10)
+                    for c in range(9)
+                    if tracker.base[r][c] != move_board[r][c]
+                ]
+
+                # Chi phan tich khi co dung 2 o thay doi
+                if len(differences) == 2:
+
+                    try:
+                        # Phat hien nuoc di ung vien
+                        candidate = detect_move(
+                            tracker.base,
+                            move_board,
+                            set(),
+                            set()
+                        )
+
+                        if candidate["status"] in ("MOVE", "CAPTURE"):
+
+                            source = candidate["from"]
+                            destination = candidate["to"]
+
+                            # Kiem tra hai o nguon va dich
+                            reliable_positions = (
+                                source not in move_unsure
+                                and destination not in move_unsure
+                            )
+
+                            # Doc CNN goc
+                            raw_board, raw_unsure = read_move_csv(
+                                CSV_PATH
+                            )
+
+                            # Lay xac suat CNN goc
+                            with CSV_PATH.open(
+                                "r",
+                                newline="",
+                                encoding="utf-8-sig"
+                            ) as file:
+
+                                raw_confidence = {
+                                    (
+                                        int(item["row"]),
+                                        int(item["col"])
+                                    ): float(item["confidence"])
+                                    for item in csv.DictReader(file)
+                                }
+
+                            # Xac minh CNN o nguon va dich
+                            cnn_confirmed = (
+                                raw_board[source[0]][source[1]]
+                                == move_board[source[0]][source[1]]
+                                and raw_board[destination[0]][destination[1]]
+                                == move_board[destination[0]][destination[1]]
+                                and source not in raw_unsure
+                                and destination not in raw_unsure
+                                and raw_confidence.get(source, 0) >= 0.70
+                                and raw_confidence.get(destination, 0) >= 0.70
+                            )
+
+                            if reliable_positions and cnn_confirmed:
+
+                                # Kiem tra luat di quan
+                                move_check = check_piece_move(
+                                    tracker.base,
+                                    source,
+                                    destination
+                                )
+
+                                if not move_check["valid"]:
+
+                                    tracker.status = (
+                                        "CANH BAO: NUOC DI SAI LUAT"
+                                    )
+
+                                    ai_status = (
+                                        "NUOC DI SAI LUAT - GIU BAN CO MOC"
+                                    )
+
+                                    print(
+                                        "CANH BAO: NUOC DI SAI LUAT",
+                                        candidate["piece"],
+                                        source,
+                                        "->",
+                                        destination,
+                                        "| Ly do:",
+                                        move_check["reason"],
+                                        flush=True
+                                    )
+
+                                    continue
+
+                                # Kiem tra chieu Tuong
+                                check_result = validate_move_with_check(
+                                    tracker.base,
+                                    move_board,
+                                    source,
+                                    destination
+                                )
+
+                                if not check_result["valid"]:
+
+                                    tracker.status = (
+                                        "SAI LUAT - CHUA GIAI CHIEU"
+                                    )
+
+                                    ai_status = (
+                                        "NUOC DI SAI LUAT - GIU BAN CO MOC"
+                                    )
+
+                                    print(
+                                        "CANH BAO:",
+                                        check_result["reason"],
+                                        flush=True
+                                    )
+
+                                    continue
+
+                                # Xac nhan nuoc di hop le
+                                confirmed = tracker.accept(
+                                    number,
+                                    move_board,
+                                    set(),
+                                    "AUTO_REVIEW_CONTEXT",
+                                    trusted_capture_positions={
+                                        source,
+                                        destination
+                                    }
+                                )
+
+                                if confirmed:
+
+                                    image = vb.create_virtual_board(
+                                        tracker.base,
+                                        set()
+                                    )
+
+                                    virtual_frame = cv2.cvtColor(
+                                        np.asarray(image),
+                                        cv2.COLOR_RGB2BGR
+                                    )
+
+                                    has_confirmed_board = True
+
+                                    tracker.latest = (
+                                        number,
+                                        virtual_frame,
+                                        tracker.base,
+                                        set()
+                                    )
+
+                                    ai_status = (
+                                        f"DA XAC NHAN NUOC DI - LUOT {number}"
+                                    )
+
+                                    print(
+                                        "XAC NHAN TU BAN CO MOC:",
+                                        candidate["piece"],
+                                        source,
+                                        "->",
+                                        destination,
+                                        flush=True
+                                    )
+
+                                    continue
+
+                    except (
+                        OSError,
+                        ValueError,
+                        KeyError,
+                        TypeError
+                    ) as error:
+
+                        print(
+                            "LOI KIEM TRA NUOC DI TU BAN CO MOC:",
+                            error,
+                            flush=True
+                        )
             if (
                 tracker.base is not None
                 and move_board is not None
                 and preview_frame is not None
-                and 1 <= len(move_unsure) < 5
-                and "sua nhan duoi" in reason
-                and "du phong" not in reason.lower()
+                and 1 <= len(move_unsure) <= 4
+                and (
+                    "sua nhan duoi" in reason
+                    or "du phong" in reason.lower()
+                )
                 and "Qua nhieu UNSURE" not in reason
             ):
 
                 try:
-                    # Kiem tra ban co truoc, Top 3,
-                    # so quan con lai va luat co
+                    # Lay cac o trong du phong
+                    fallback_positions = set()
+
+                    if OPTIMIZED_PATH.is_file():
+                        with OPTIMIZED_PATH.open(
+                            "r",
+                            newline="",
+                            encoding="utf-8-sig"
+                        ) as file:
+
+                            for item in csv.DictReader(file):
+                                if (
+                                    item.get("reason")
+                                    == "DUNG_PHUONG_AN_TRONG_DU_PHONG"
+                                ):
+                                    fallback_positions.add(
+                                        (
+                                            int(item["row"]),
+                                            int(item["col"])
+                                        )
+                                    )
+
+                    # Xac minh dua tren ban co moc
                     recovered = recover_board(
                         tracker.base,
                         move_board,
                         move_unsure,
                         TOP3_PATH,
-                        max_unsure=4
+                        max_unsure=4,
+                        fallback_positions=fallback_positions
                     )
-
                     if recovered is not None:
 
                         (
@@ -1503,11 +2378,11 @@ def handle_results(
                         flush=True
                     )
 
-            # Neu chua xac minh duoc
             # thi giu nguyen REVIEW
             if not can_accept_move:
 
-                tracker.observe(
+                # Thu xac minh nuoc an quan co UNSURE
+                confirmed_capture = tracker.observe(
                     number,
                     preview_frame,
                     move_board,
@@ -1515,6 +2390,22 @@ def handle_results(
                     False
                 )
 
+                # Neu nuoc an quan da duoc xac nhan
+                if confirmed_capture:
+
+                    # Ve lai ban co da duoc xac nhan
+                    image = vb.create_virtual_board(
+                        tracker.base,
+                        set()
+                    )
+
+                    virtual_frame = cv2.cvtColor(
+                        np.asarray(image),
+                        cv2.COLOR_RGB2BGR
+                    )
+
+                    has_confirmed_board = True
+                    can_accept_move = True
             # hien ban co tam de nguoi dung kiem tra.
             # giu nguyen ban co do.
             if can_accept_move:
@@ -1529,19 +2420,37 @@ def handle_results(
                 and preview_frame is not None
             ):
 
-                virtual_frame = preview_frame
+                # Kiem tra bat buoc du hai Tuong
+                if tracker.has_both_generals(move_board):
 
-                ai_status = (
-                    f"CHUA XAC NHAN - LUOT {number}"
-                )
+                    # Chi hien ban co tam co du hai Tuong
+                    virtual_frame = preview_frame
 
+                    ai_status = (
+                        f"CHUA XAC NHAN - LUOT {number}"
+                    )
+
+                else:
+
+                    # Khong hien ban co thieu Tuong
+                    virtual_frame = create_waiting_frame()
+
+                    ai_status = (
+                        "THIEU TUONG - CHO BAN CO HOP LE"
+                    )
+
+            # Da co ban co moc hop le
             elif has_confirmed_board:
 
+                # Giu ban co ao da xac nhan
                 ai_status = (
                     "GIU BAN CO DA XAC NHAN"
                 )
 
+            # Chua co du lieu ban co
             else:
+
+                virtual_frame = create_waiting_frame()
 
                 ai_status = (
                     "CHUA CO BAN CO TAM"
@@ -1612,10 +2521,28 @@ def handle_results(
                 seconds
             ) = result
 
-            tracker.observe(number, None, None, set(), False)
-            ai_status = (
-                "AI FAILED - GIU BAN CO HIEN TAI"
-            )
+            # Loi CNN khong lam mat ban co moc
+            if tracker.base is not None:
+
+                tracker.status = (
+                    "DA CO MOC - LOI NHAN DIEN CNN"
+                )
+
+                ai_status = (
+                    "AI FAILED - GIU BAN CO DA XAC NHAN"
+                )
+
+                has_confirmed_board = True
+
+            else:
+
+                tracker.status = (
+                    "LOI CNN - CHUA CO BAN CO MOC"
+                )
+
+                ai_status = (
+                    "AI FAILED - CHUA CO BAN CO MOC"
+                )
 
             print(
                 "\nLOI NHAN DIEN",
@@ -1898,7 +2825,17 @@ def main():
                     has_confirmed_board = True
                     ai_status = f"XAC NHAN TAY - LUOT {number}"
             elif key in (ord("r"), ord("R")):
+
+                # Xoa ban co moc
                 tracker.reset()
+
+                # Xoa hinh ban co cu
+                virtual_frame = create_waiting_frame()
+
+                # Cho xac nhan moc moi
+                has_confirmed_board = False
+
+                ai_status = "CHO BAN CO MOC MOI"
 
             if key in (
                 ord("q"),
