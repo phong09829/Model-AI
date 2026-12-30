@@ -25,6 +25,7 @@ import live_geometry as geo
 import virtual_board as vb
 from move_detector import detect_move, read_board_csv as read_move_csv, print_result
 from move_rules import check_piece_move 
+from game_end import evaluate_game_end
 from check_tuong import validate_move_with_check
 from context_validator import recover_board
 from context_one_scan import analyze_move, count_pieces
@@ -56,6 +57,14 @@ SCRIPT_TIMEOUT = 180
 
 REJECT_EMPTY_BOARD = True
 REQUIRE_BOTH_GENERALS = True
+# Quan Do di truoc theo luat co tuong
+FIRST_TURN = "do"
+
+# Ten hien thi cua hai ben
+TURN_NAMES = {
+    "do": "DO",
+    "den": "DEN"
+}
 
 MIN_AUTO_CORRECTION_PROB = 0.70
 
@@ -1025,6 +1034,12 @@ class MoveTracker:
         self.latest = None
         self.preview = None
         self.checked_color = None
+        self.next_color = FIRST_TURN
+        # Trang thai ket thuc van co
+        self.game_over = False
+        self.winner = None
+        self.game_over_reason = None
+
         self.status = "CHO BAN CO MOC"
         self.last_move = "Chua co nuoc di"
         self.count = 0
@@ -1223,6 +1238,12 @@ class MoveTracker:
         self.last_event = None
         self.last_event_at = None
         self.checked_color = None
+
+        # Reset ket qua thang thua
+        self.game_over = False
+        self.winner = None
+        self.game_over_reason = None
+        self.next_color = FIRST_TURN
         self.clear_pending()
         self.status = "DA RESET - CHO BAN CO MOC MOI"
         self.last_move = "Chua co nuoc di tu moc moi"
@@ -1330,6 +1351,12 @@ class MoveTracker:
     ):
 
         # 1. Kiem tra du hai Tuong truoc khi xac nhan
+        if self.game_over:
+            print(
+                "VAN CO DA KET THUC - NHAN R DE RESET",
+                flush=True
+            )
+            return False
         if not self.has_both_generals(board):
 
             self.status = "THIEU TUONG - GIU BAN CO MOC"
@@ -1510,9 +1537,55 @@ class MoveTracker:
             return True
         if kind not in ("MOVE", "CAPTURE"):
             self.status = kind + " - GIU MOC; P/C HOAC R"
-            print("MOVE TRACKER:", kind, result["reason"], flush=True)
+            print(
+                "MOVE TRACKER:",
+                kind,
+                result["reason"],
+                flush=True
+            )
             return False
-        # 13.1. KIEM TRA LUAT DI CHUYEN CUA QUAN
+
+        # 13.1. KIEM TRA LUOT DANH
+        moving_color = result["piece"].rsplit("_", 1)[-1]
+
+        if moving_color != self.next_color:
+
+            expected_name = TURN_NAMES[self.next_color]
+            actual_name = TURN_NAMES.get(
+                moving_color,
+                moving_color
+            )
+
+            self.status = (
+                "SAI LUOT - PHAI DI QUAN " + expected_name
+            )
+
+            print(
+                "\nCANH BAO: DI SAI LUOT",
+                flush=True
+            )
+
+            print(
+                "DANG DEN LUOT QUAN:",
+                expected_name,
+                flush=True
+            )
+
+            print(
+                "NHUNG PHAT HIEN QUAN:",
+                actual_name,
+                flush=True
+            )
+
+            print(
+                "KHONG CAP NHAT BAN CO",
+                "KHONG GHI LICH SU",
+                flush=True
+            )
+
+            return False
+
+        # 13.2. KIEM TRA LUAT DI CHUYEN CUA QUAN
         move_check = check_piece_move(
             self.base,
             result["from"],
@@ -1574,9 +1647,44 @@ class MoveTracker:
             result["to"],
             flush=True
         )
+        # Xac dinh ben di va ben den luot tiep theo
+        moving_color = result["piece"].rsplit("_", 1)[-1]
+
+        next_color = (
+            "den" if moving_color == "do" else "do"
+        )
+
+        # Kiem tra ket thuc van sau nuoc di
+        try:
+            end_result = evaluate_game_end(
+                board,
+                next_color
+            )
+
+        except ValueError as error:
+            self.status = "LOI KIEM TRA KET THUC VAN CO"
+
+            print(
+                "LOI GAME END:",
+                error,
+                flush=True
+            )
+
+            return False
+
+        if end_result["status"] == "INVALID":
+            self.status = "BAN CO SAI LUAT - GIU MOC"
+            return False
+
+        # Tao du lieu lich su
         entry = dict(result)
         entry["check"] = check_result["check"]
         entry["checked_color"] = check_result["checked_color"]
+
+        # Luu them trang thai van co
+        entry["game_status"] = end_result["status"]
+        entry["winner"] = end_result["winner"]
+        entry["game_over_reason"] = end_result["reason"]
         entry.update(
             time=datetime.now().astimezone().isoformat(timespec="seconds"),
             scan=number, move_number=self.count + 1, confirmation=mode
@@ -1590,7 +1698,21 @@ class MoveTracker:
             self.status = "LOI LUU LICH SU - GIU MOC"
             print("LOI LUU NUOC DI:", error, flush=True)
             return False
+        # Da ghi nuoc di vao lich su thanh cong
         self.count += 1
+
+        # Chuyen luot sang ben doi phuong
+        self.next_color = (
+            "den" if self.next_color == "do" else "do"
+        )
+
+        print(
+            "DA CHUYEN LUOT - LUOT QUAN",
+            TURN_NAMES[self.next_color],
+            "DANH",
+            flush=True
+        )
+
         self.last_event = entry
         self.last_event_at = time.monotonic()
         self.recent_moves.append(entry)
@@ -1609,17 +1731,86 @@ class MoveTracker:
             f"#{self.count} {kind}: {result['piece']} "
             f"r{sr:02d}_c{sc:02d} -> r{dr:02d}_c{dc:02d}"
         )
+         # Lay trang thai chieu Tuong
         self.checked_color = check_result["checked_color"]
 
+        # Nuoc di hop le va dang chieu Tuong
         if self.checked_color is not None:
+
             self.status = (
                 "CHIEU TUONG " +
                 self.checked_color.upper()
             )
+
+            print(
+                "\nCANH BAO: CHIEU TUONG",
+                self.checked_color.upper(),
+                flush=True
+            )
+
+            print(
+                "QUAN CHIEU:",
+                result["piece"],
+                flush=True
+            )
+
+            print(
+                "TU:",
+                result["from"],
+                "DEN:",
+                result["to"],
+                flush=True
+            )
+
+        # Nuoc di hop le nhung khong chieu
         else:
             self.status = "DA GHI NUOC DI - " + mode
+
+        # Kiem tra da ket thuc van hay chua
+        if end_result["status"] in ("CHECKMATE", "STALEMATE"):
+
+            self.game_over = True
+            self.winner = end_result["winner"]
+            self.game_over_reason = end_result["reason"]
+
+            loser = (
+                "den" if self.winner == "do" else "do"
+            )
+
+            self.status = (
+                f"CO {self.winner.upper()} THANG - "
+                f"CO {loser.upper()} THUA"
+            )
+
+            self.last_move = (
+                f"{end_result['reason']} - "
+                f"CO {self.winner.upper()} THANG"
+            )
+
+            print(
+                "\nKET THUC VAN CO",
+                flush=True
+            )
+
+            print(
+                self.status,
+                flush=True
+            )
+
+            print(
+                "LY DO:",
+                self.game_over_reason,
+                flush=True
+            )
+
+            print(
+                "NHAN R DE BAT DAU VAN MOI",
+                flush=True
+            )
+
         print_result(result)
         print("DA LUU:", self.history, flush=True)
+
         return True
 
     def toggle_preview(self):
@@ -1680,17 +1871,88 @@ class MoveTracker:
 
         return confirmed_frame, number
     def footer(self):
+
+        # Tao thanh thong tin
         footer = np.full(
-            (88, PANEL_WIDTH * 2 + SIDEBAR_WIDTH, 3),
+            (110, PANEL_WIDTH * 2 + SIDEBAR_WIDTH, 3),
             35,
             dtype=np.uint8
         )
-        cv2.putText(footer, "NUOC DI: " + self.status, (15, 22), FONT,
-                    0.52, (0, 220, 255), 1, cv2.LINE_AA)
-        cv2.putText(footer, self.last_move, (15, 46), FONT,
-                    0.55, (220, 255, 220), 1, cv2.LINE_AA)
-        cv2.putText(footer, "P: xem tam | C: xac nhan anh tam | R: reset moc | Q: thoat",
-                    (15, 72), FONT, 0.50, (230, 230, 230), 1, cv2.LINE_AA)
+
+        # Hien trang thai nuoc di
+        cv2.putText(
+            footer,
+            "NUOC DI: " + self.status,
+            (15, 22),
+            FONT,
+            0.52,
+            (0, 220, 255),
+            1,
+            cv2.LINE_AA
+        )
+
+        # Hien nuoc di cuoi cung
+        cv2.putText(
+            footer,
+            self.last_move,
+            (15, 46),
+            FONT,
+            0.55,
+            (220, 255, 220),
+            1,
+            cv2.LINE_AA
+        )
+
+        # Xac dinh noi dung luot danh
+        if getattr(self, "game_over", False):
+
+            turn_text = "VAN CO DA KET THUC"
+            turn_color = (0, 0, 255)
+
+        elif self.base is None:
+
+            turn_text = "CHUA XAC NHAN BAN CO MOC"
+            turn_color = (220, 220, 220)
+
+        else:
+
+            turn_text = (
+                "LUOT QUAN "
+                + TURN_NAMES[self.next_color]
+                + " DANH"
+            )
+
+            # OpenCV dung he mau BGR
+            turn_color = (
+                (0, 0, 255)
+                if self.next_color == "do"
+                else (255, 255, 255)
+            )
+
+        # Hien luot danh
+        cv2.putText(
+            footer,
+            turn_text,
+            (15, 73),
+            FONT,
+            0.70,
+            turn_color,
+            2,
+            cv2.LINE_AA
+        )
+
+        # Phim dieu khien
+        cv2.putText(
+            footer,
+            "P: xem tam | C: xac nhan | R: reset | Q: thoat",
+            (15, 99),
+            FONT,
+            0.48,
+            (230, 230, 230),
+            1,
+            cv2.LINE_AA
+        )
+
         return footer
 
 
@@ -1712,7 +1974,26 @@ def handle_results(
             break
 
         kind = result[0]
+        # Giu ket qua thang thua sau khi ket thuc van
+        if tracker.game_over and kind in ("OK", "REVIEW", "FAILED"):
 
+            if tracker.has_both_generals(tracker.base):
+
+                image = vb.create_virtual_board(
+                    tracker.base,
+                    set()
+                )
+
+                virtual_frame = cv2.cvtColor(
+                    np.asarray(image),
+                    cv2.COLOR_RGB2BGR
+                )
+
+                has_confirmed_board = True
+
+            ai_status = "VAN CO DA KET THUC"
+
+            continue
         # 14.0. NHAN DIEN NUOC DI TRONG MOT LUOT
         if (
             kind in ("OK", "REVIEW")
@@ -1732,6 +2013,40 @@ def handle_results(
                 )
 
                 status = analysis["status"]
+
+                # Kiem tra sai luot voi nuoc di da xac dinh
+                if status in ("VALID", "ILLEGAL"):
+
+                    moving_piece = analysis.get("piece")
+
+                    if moving_piece is not None:
+
+                        moving_color = moving_piece.rsplit("_", 1)[-1]
+
+                        if moving_color != tracker.next_color:
+
+                            tracker.status = (
+                                "SAI LUOT - PHAI DI QUAN "
+                                + TURN_NAMES[tracker.next_color]
+                            )
+
+                            ai_status = (
+                                "DI SAI LUOT - GIU BAN CO MOC"
+                            )
+
+                            print(
+                                "CANH BAO: DI SAI LUOT",
+                                "| Phai di:",
+                                TURN_NAMES[tracker.next_color],
+                                "| Phat hien:",
+                                TURN_NAMES.get(
+                                    moving_color,
+                                    moving_color
+                                ),
+                                flush=True
+                            )
+
+                            status = "WRONG_TURN"
 
                 print(
                     "CONTEXT:",
@@ -1823,6 +2138,14 @@ def handle_results(
                     )
 
                 # 14.0C. CHUA XAC MINH DUOC NUOC DI
+                elif status == "WRONG_TURN":
+
+                    print(
+                        "GIU BAN CO MOC - KHONG DOI LUOT",
+                        flush=True
+                    )
+
+                # 14.0D. CHUA XAC MINH DUOC NUOC DI
                 else:
 
                     tracker.status = (
@@ -1983,7 +2306,7 @@ def handle_results(
 
             else:
 
-                # 4. Neu chua xac nhan, giu ban co moc
+                # 4. Da co moc thi giu ban co da xac nhan
                 if tracker.has_both_generals(tracker.base):
 
                     image = vb.create_virtual_board(
@@ -1997,12 +2320,41 @@ def handle_results(
                     )
 
                     has_confirmed_board = True
-
                     ai_status = "GIU BAN CO DA XAC NHAN"
 
+                # 5. Chua co moc thi hien ket qua CNN de xem tam
+                elif (
+                    new_frame is not None
+                    and tracker.has_both_generals(move_board)
+                ):
+
+                    virtual_frame = new_frame
+
+                    tracker.latest = (
+                        number,
+                        new_frame,
+                        tuple(tuple(row) for row in move_board),
+                        set(move_unsure)
+                    )
+
+                    has_confirmed_board = False
+
+                    ai_status = (
+                        f"CHUA XAC NHAN - LUOT {number}"
+                    )
+
+                    tracker.status = (
+                        "CHUA CO MOC - NHAN P ROI C"
+                    )
+
+                    print(
+                        "DA HIEN BAN CO TAM - NHAN P ROI C",
+                        flush=True
+                    )
+
+                # 6. Khong co du lieu ban co hop le
                 else:
 
-                    # 5. Chua co moc hop le
                     virtual_frame = create_waiting_frame()
 
                     has_confirmed_board = False
@@ -2010,12 +2362,6 @@ def handle_results(
                     ai_status = (
                         "CHO BAN CO CO DU HAI TUONG"
                     )
-
-                print(
-                    "GIU BAN CO AO CU - "
-                    "CHUA XAC NHAN NUOC DI",
-                    flush=True
-                )
 
             print(
                 "\nNHAN DIEN THANH CONG",
@@ -2635,7 +2981,7 @@ def main():
         cv2.resizeWindow(
             WINDOW_NAME,
             PANEL_WIDTH * 2 + SIDEBAR_WIDTH,
-            PANEL_HEIGHT + HEADER_HEIGHT + 88
+            PANEL_HEIGHT + HEADER_HEIGHT + 110
         )
 
         # 15.4. Trang thai ban dau

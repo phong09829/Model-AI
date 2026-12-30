@@ -140,7 +140,9 @@ def create_move_sidebar(
         or "CHUA GIAI CHIEU" in status
     )
 
-    if is_warning:
+    if "THANG" in status or "THUA" in status:
+        status_color = (0, 0, 255)
+    elif is_warning:
         status_color = (0, 0, 255)
     else:
         status_color = (235, 235, 235)
@@ -153,6 +155,8 @@ def create_move_sidebar(
         "CHIEU TUONG" in status
         or "SAI LUAT" in status
         or "CHUA GIAI CHIEU" in status
+        or "THANG" in status
+        or "THUA" in status
     )
 
     status_color = (
@@ -162,13 +166,15 @@ def create_move_sidebar(
     )
 
     # Tang co chu trang thai
+    status_scale = 0.68 if ("THANG" in status or "THUA" in status) else 0.60
+    status_thickness = 2 if ("THANG" in status or "THUA" in status) else 2
     write_line(
         panel,
         status,
         16, 100,
-        0.60,
+        status_scale,
         status_color,
-        2
+        status_thickness
     )
 
     # Hien thi ly do sai luat tren nhieu dong

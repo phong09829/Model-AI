@@ -261,11 +261,7 @@ def analyze_move(base, top3_path):
 
             if old_piece == EMPTY:
                 continue
-
-            # Khong tu dong di chuyen Tuong
-            if old_piece in ("tuong_do", "tuong_den"):
-                continue
-
+  
             top_label, probs = observed[(r, c)]
 
             p_empty = probs.get(EMPTY, 0.0)

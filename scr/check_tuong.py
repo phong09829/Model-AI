@@ -60,19 +60,58 @@ def validate_move_with_check(before, after, source, destination):
     try:
         my_check_before = is_in_check(before, mover)
         enemy_check_before = is_in_check(before, enemy)
+
+        # Kiem tra ban co moc bat thuong
         if my_check_before and enemy_check_before:
-            return {"valid": False, "reason": "Ban co moc bat thuong: hai ben deu bi chieu"}
+            return {
+                "valid": False,
+                "reason": "BAN CO MOC SAI - HAI BEN DEU BI CHIEU"
+            }
+
+        # Ben dang bi chieu phai di truoc de giai chieu
         if enemy_check_before:
-            return {"valid": False, "reason": f"Ben {enemy} dang bi chieu, phai di ben {enemy}"}
+            return {
+                "valid": False,
+                "reason": f"BEN {enemy.upper()} DANG BI CHIEU - PHAI DI BEN {enemy.upper()}"
+            }
+
+        # Khong cho phep hai Tuong nhin thang vao nhau
+        if generals_face(after):
+            return {
+                "valid": False,
+                "reason": "SAI LUAT - HAI TUONG DOI MAT"
+            }
+
+        # Kiem tra nuoc di co giai duoc chieu hay khong
         if is_in_check(after, mover):
-            return {"valid": False, "reason": "Nuoc di khong giai chieu hoac lam Tuong minh bi chieu"}
+
+            if my_check_before:
+                return {
+                    "valid": False,
+                    "reason": "SAI LUAT - NUOC DI KHONG GIAI CHIEU"
+                }
+
+            return {
+                "valid": False,
+                "reason": "SAI LUAT - TU DUA TUONG MINH VAO THE BI CHIEU"
+            }
+
+        # Kiem tra nuoc di co chieu Tuong doi phuong
         enemy_in_check = is_in_check(after, enemy)
+
     except ValueError as exc:
-        return {"valid": False, "reason": str(exc)}
-    return {"valid": True, "reason": "Hop le", "check": enemy_in_check,
-            "checked_color": enemy if enemy_in_check else None}
+        return {
+            "valid": False,
+            "reason": str(exc)
+        }
 
-
+    # Tra ket qua nuoc di hop le
+    return {
+        "valid": True,
+        "reason": "HOP LE - CHIEU TUONG" if enemy_in_check else "HOP LE",
+        "check": enemy_in_check,
+        "checked_color": enemy if enemy_in_check else None
+    }
 if __name__ == "__main__":
     def board():
         b = [[EMPTY] * 9 for _ in range(10)]
